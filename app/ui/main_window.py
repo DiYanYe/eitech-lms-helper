@@ -25,12 +25,12 @@ from app.ui.pages.login_page import LoginPage
 from app.ui.pages.materials_page import MaterialsPage
 from app.ui.widgets import NavButton, ToastHost, UserChip
 from app.ui.workers import (
-    CourseListWorker, DownloadWorker, HomeworkWorker, TreeWorker,
+    CourseListWorker, DownloadWorker, HomeworkWorker, TreeWorker, wait_on_exit,
 )
 
 PAGES = [("materials", "📚  资料下载"), ("downloads", "⬇️  下载管理"), ("homework", "📝  作业列表")]
 
-SELECTED_KEY = "courses/selected"   # QSettings：已选课程 key（JSON 数组，courseId|clazzId）
+SELECTED_KEY = "courses/selected"   # 账号摘要 → 已选课程 key 列表，兼容旧 JSON 数组
 
 
 class MainWindow(QMainWindow):
@@ -41,14 +41,21 @@ class MainWindow(QMainWindow):
         self._settings = QSettings("eitech", "lms-helper")
         self._session = None
         self._all_courses = []           # 平台全量课程（仅供管理课程展示）
-        self._subscribed: set = self._load_selected()
+        self._subscribed = set()
         self._hw_by_key: dict = {}       # course_key -> (课程名, [Homework])
         self._hw_requested: set = set()  # 已派发给 HomeworkWorker 的 course_key
         self._pending_hw: list = []      # 选课新增、待补拉的 Course
-        self._stuenc: dict = {}          # course_key -> stuenc（下载 referer 用）
+        self._homework_timer = QTimer(self)
+        self._homework_timer.setSingleShot(True)
+        self._homework_timer.timeout.connect(self._refresh_homework_page)
         self._homework_worker = None
         self._course_list_worker = None
-        self._tree_workers: dict = {}    # course_key -> TreeWorker
+        self._tree_workers = set()
+        self._pending_layers = []
+        self._retiring = []
+        self._retire_timer = QTimer(self)
+        self._retire_timer.setInterval(100)
+        self._retire_timer.timeout.connect(self._reap_sessions)
 
         self._force_quit = False         # 托盘「退出」/弹窗「完全退出」置位后 closeEvent 直接清理
         self._close_action = str(self._settings.value("close/action", "ask"))
@@ -132,25 +139,27 @@ class MainWindow(QMainWindow):
 
     # ---------- 选课持久化 ----------
 
-    def _load_selected(self) -> set:
-        raw = self._settings.value(SELECTED_KEY, "")
-        if not raw:
-            return set()
+    def _load_selected(self):
         try:
-            data = json.loads(raw)
-        except ValueError:
-            return set()
-        return {str(k) for k in data} if isinstance(data, list) else set()
+            data = json.loads(self._settings.value(SELECTED_KEY, "") or "{}")
+        except (TypeError, ValueError):
+            data = {}
+        # v1 的列表归属首次成功获取课程的账号；之后按账号隔离。
+        self._selections = data if isinstance(data, dict) else {}
+        self._legacy_selection = isinstance(data, list)
+        selected = data if self._legacy_selection else self._selections.get(self._session.account, [])
+        return set(map(str, selected)) if isinstance(selected, list) else set()
 
     def _save_selected(self):
-        self._settings.setValue(SELECTED_KEY, json.dumps(sorted(self._subscribed)))
+        self._selections[self._session.account] = sorted(self._subscribed)
+        self._settings.setValue(SELECTED_KEY, json.dumps(self._selections))
 
     # ---------- 信号装配 ----------
 
     def _wire_signals(self):
         self._login_page.login_success.connect(self._on_login_success)
         self._user_chip.clicked.connect(lambda: self.show_page("login"))
-        self._materials_page.course_selected.connect(self._on_course_selected)
+        self._materials_page.layer_requested.connect(self._load_layer)
         self._materials_page.manage_requested.connect(self._open_course_manager)
         self._materials_page.download_requested.connect(self._start_download)
         self._download_page.tasks_changed.connect(self._nav["downloads"].set_badge)
@@ -163,22 +172,22 @@ class MainWindow(QMainWindow):
 
     def _on_login_success(self, session, display_name: str):
         if self._session is not None:
-            try:
-                self._session.close()
-            except Exception:
-                pass
+            self._stop_session()
         self._session = session
+        self._subscribed = self._load_selected()
         self._reset_data()               # 重新登录一律按新会话重建数据
         self._user_chip.set_user(display_name)
         self.toast("登录成功，Cookie 已缓存")
-        QTimer.singleShot(900, lambda: self.show_page("materials"))
+        self.show_page("materials")
         self._start_course_list()
 
     def _reset_data(self):
         self._hw_by_key = {}
+        self._homework_page.set_refreshing(False)
         self._hw_requested = set()
         self._pending_hw = []
-        self._stuenc = {}
+        self._all_courses = []
+        self._homework_timer.stop()
         self._materials_page.set_courses([])
         self._homework_page.set_data({})
 
@@ -192,10 +201,15 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _on_course_list(self, course_list: list):
+        if self.sender() is not self._course_list_worker or not self._session:
+            return
         self._all_courses = list(course_list)
+        if course_list and getattr(self, "_legacy_selection", False):
+            self._save_selected()
+            self._legacy_selection = False
         subscribed = [c for c in self._all_courses
                       if courses_api.course_key(c) in self._subscribed]
-        self._materials_page.set_courses(subscribed)   # 内部会触发首课 course_selected
+        self._materials_page.set_courses(subscribed)
         if subscribed:
             self._start_homework_worker(subscribed)
         else:
@@ -204,8 +218,10 @@ class MainWindow(QMainWindow):
     # ---------- 作业（已选课程，逐课渐进） ----------
 
     def _start_homework_worker(self, course_list: list):
+        if self._session is None or self._session.stopped:
+            return
         self._homework_page.set_refreshing(True)
-        if self._homework_worker and self._homework_worker.isRunning():
+        if self._homework_worker is not None:
             have = {courses_api.course_key(c) for c in self._pending_hw}
             self._pending_hw.extend(
                 c for c in course_list if courses_api.course_key(c) not in have)
@@ -233,19 +249,27 @@ class MainWindow(QMainWindow):
         self._start_homework_worker(subscribed)
 
     def _on_homework_batch_done(self):
-        if self._pending_hw:
+        if not self._homework_worker or self.sender() is not self._homework_worker:
+            return
+        self._homework_worker.wait()
+        self._homework_worker.deleteLater()
+        self._homework_worker = None
+        if self._pending_hw and self._session and not self._session.stopped:
             batch, self._pending_hw = self._pending_hw, []
             self._start_homework_worker(batch)
         else:
+            self._homework_timer.stop()
+            self._refresh_homework_page()
             self._homework_page.set_refreshing(False)
 
-    def _on_homework_ready(self, key: str, name: str, stuenc: str, items: list):
+    def _on_homework_ready(self, key: str, name: str, items: list):
+        if self.sender() is not self._homework_worker:
+            return
         if key not in self._subscribed:   # 期间被移除的课程：丢弃结果
             return
         self._hw_by_key[key] = (name, list(items))
-        if stuenc:
-            self._stuenc[key] = stuenc
-        self._refresh_homework_page()
+        if not self._homework_timer.isActive():
+            self._homework_timer.start(120)
 
     def _refresh_homework_page(self):
         data: dict = {}
@@ -255,33 +279,43 @@ class MainWindow(QMainWindow):
 
     # ---------- 资料树（选中课程按需拉取） ----------
 
-    def _on_course_selected(self, course):
-        if self._session is None:
-            return
-        if not self._materials_page.begin_load_if_needed(course):
-            return
+    def _load_layer(self, course, entry, force):
         key = courses_api.course_key(course)
-        w = TreeWorker(self._session, course, self)
-        self._tree_workers[key] = w
-        w.tree_ready.connect(self._on_tree_ready)
-        w.failed.connect(self._on_tree_failed)
+        if not self._session or self._session.stopped or key not in self._subscribed:
+            self._materials_page.set_layer(key, entry, [], 0, error="请求已停止，请重新登录")
+            return
+        if force:
+            self._session.invalidate(key)
+        if len(self._tree_workers) >= 2:
+            task = (course, entry)
+            if entry.node is None:
+                self._pending_layers.insert(0, task)
+            else:
+                self._pending_layers.append(task)
+            return
+        w = TreeWorker(self._session, course, entry, self)
+        self._tree_workers.add(w)
+        w.layer_ready.connect(self._on_layer)
         w.session_expired.connect(self._on_session_expired)
         w.risk_stopped.connect(self._on_risk_stopped)
+        w.finished.connect(self._release_layer_worker)
         w.start()
 
-    def _on_tree_ready(self, key: str, stuenc: str, roots: list, todos: list):
-        self._tree_workers.pop(key, None)
-        if key not in self._subscribed:
-            return
-        if stuenc:
-            self._stuenc[key] = stuenc
-        self._materials_page.set_course_roots(key, roots)
-        for t in todos:                   # 分页达上限等完整性告警
-            self.toast(f"告警：{t}")
+    def _on_layer(self, nodes, fetched, cached, error):
+        w = self.sender()
+        if w in self._tree_workers and w.key in self._subscribed:
+            self._materials_page.set_layer(w.key, w.entry, nodes, fetched, cached, error)
 
-    def _on_tree_failed(self, key: str, err: str):
-        self._tree_workers.pop(key, None)
-        self._materials_page.set_course_roots(key, [], error=err)
+    def _release_layer_worker(self):
+        w = self.sender()
+        if w in self._tree_workers:
+            self._tree_workers.remove(w)
+            w.wait()
+            w.deleteLater()
+            while self._pending_layers and len(self._tree_workers) < 2:
+                course, entry = self._pending_layers.pop(0)
+                if self._materials_page.has_entry(course, entry):
+                    self._load_layer(course, entry, False)
 
     # ---------- 管理课程 ----------
 
@@ -296,9 +330,18 @@ class MainWindow(QMainWindow):
         removed = self._subscribed - selected
         self._subscribed = selected
         self._save_selected()
+        self._pending_layers = [(c, e) for c, e in self._pending_layers
+                                if courses_api.course_key(c) not in removed]
+        self._pending_hw = [c for c in self._pending_hw if courses_api.course_key(c) not in removed]
+        if self._homework_worker:
+            self._homework_worker.remove_courses(removed)
+        self._download_page.stop_tasks("课程已移除", removed)
+        for worker in self._tree_workers:
+            if worker.key in removed:
+                worker.request_stop()
         for k in removed:                 # 移除课程：清缓存，之后零请求
             self._hw_by_key.pop(k, None)
-            self._stuenc.pop(k, None)
+            self._session.invalidate(k)
             self._hw_requested.discard(k)
         subscribed_courses = [c for c in self._all_courses
                               if courses_api.course_key(c) in self._subscribed]
@@ -312,28 +355,66 @@ class MainWindow(QMainWindow):
 
     # ---------- 下载 ----------
 
-    def _start_download(self, files: list):
+    def _start_download(self, selection):
         course = self._materials_page.current_course()
-        if course is None or self._session is None:
+        if not course or not self._session or self._session.stopped:
+            self.toast("请求已停止，请重新登录")
             return
-        key = courses_api.course_key(course)
-        worker = DownloadWorker(self._session, course, files,
-                                self._stuenc.get(key, ""),
-                                self._materials_page.download_dir)
-        self._download_page.start_tasks(files, worker)
+        worker = DownloadWorker(self._session, course, selection, self._materials_page.download_dir)
+        self._download_page.start_tasks(None, worker, course.name)
         self.show_page("downloads")
 
-    # ---------- 会话失效 / 风控 ----------
+    def _stop_session(self):
+        session, self._session = self._session, None
+        if session:
+            session.stop()
+        self._pending_hw.clear()
+        self._homework_timer.stop()
+        workers = list(self._tree_workers) + [self._course_list_worker, self._homework_worker]
+        self._tree_workers.clear()
+        self._pending_layers.clear()
+        self._course_list_worker = self._homework_worker = None
+        for worker in workers:
+            stop = getattr(worker, "request_stop", None)
+            if stop:
+                stop()
+        download = self._download_page.shutdown(wait=False)
+        workers.append(download)
+        self._retiring.append((session, [w for w in workers if w is not None]))
+        self._reap_sessions()
+
+    def _reap_sessions(self, wait=False):
+        # 旧网络请求可能仍在等待超时。保持线程引用，允许新会话立即使用界面。
+        for session, workers in self._retiring[:]:
+            if not wait and any(w.isRunning() for w in workers):
+                continue
+            for worker in workers:
+                if wait:
+                    wait_on_exit(worker)
+                else:
+                    worker.wait()
+                worker.deleteLater()
+            if session:
+                session.close()
+            self._retiring.remove((session, workers))
+        if self._retiring:
+            self._retire_timer.start()
+        else:
+            self._retire_timer.stop()
+
+    def _from_current_session(self):
+        sender = self.sender()
+        return (self._session is not None and sender is not None and
+                (sender is self._download_page or getattr(sender, "_session", None) is self._session))
 
     def _on_session_expired(self):
-        if self._session is not None:
-            try:
-                self._session.close()
-            except Exception:
-                pass
-        self._session = None
-        browser.discard_cookies()
-        self._pending_hw = []
+        if not self._from_current_session():
+            return
+        self._stop_session()
+        try:
+            browser.discard_cookies()
+        except OSError:
+            self.toast("登录缓存清理失败，请检查数据目录权限")
         self._homework_page.set_refreshing(False)
         self._reset_data()
         self._user_chip.set_user("未登录")
@@ -341,6 +422,12 @@ class MainWindow(QMainWindow):
         self.show_page("login")
 
     def _on_risk_stopped(self, message: str):
+        if not self._from_current_session():
+            return
+        self._session.stop()
+        self._pending_hw.clear()
+        self._download_page.stop_tasks("命中风控")
+        self._homework_page.set_refreshing(False)
         self.toast(f"已停止：命中平台风控，请稍后再试（{message}）")
 
     # ---------- 系统托盘 ----------
@@ -449,28 +536,8 @@ class MainWindow(QMainWindow):
 
     def _teardown(self):
         self._login_page.shutdown()
-        self._download_page.shutdown()
-        workers = [self._course_list_worker, self._homework_worker]
-        workers.extend(self._tree_workers.values())
-        for w in workers:
-            # 单发短任务 worker（CourseListWorker 等）没有停止接口，getattr 兜底
-            stop = getattr(w, "request_stop", None)
-            if w is not None and w.isRunning() and stop:
-                stop()
-        for w in workers:
-            if w is not None and w.isRunning():
-                w.wait(1500)
-        for w in workers:
-            if w is not None and w.isRunning():
-                # 兜底：请求卡在长超时（如课程列表 30s）时强杀，避免进程退出时
-                # QThread 运行中被销毁触发 qFatal 崩溃框
-                w.terminate()
-                w.wait(1000)
-        if self._session is not None:
-            try:
-                self._session.close()
-            except Exception:
-                pass
+        self._stop_session()
+        self._reap_sessions(wait=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

@@ -8,6 +8,7 @@
 """
 import json
 import time
+import tempfile
 from pathlib import Path
 
 from DrissionPage import ChromiumOptions, ChromiumPage
@@ -71,7 +72,15 @@ def save_cookies(cookies: dict):
     p = cookies_cache_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(cookies, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    p.write_bytes(dpapi_encrypt(raw))
+    encrypted = dpapi_encrypt(raw)
+    f = tempfile.NamedTemporaryFile(dir=p.parent, delete=False)
+    temp = Path(f.name)
+    try:
+        with f:
+            f.write(encrypted)
+        temp.replace(p)
+    finally:
+        temp.unlink(missing_ok=True)
     try:
         _legacy_json_path().unlink(missing_ok=True)
     except OSError:

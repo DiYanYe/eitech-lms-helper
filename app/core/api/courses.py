@@ -49,6 +49,7 @@ def fetch_course_list(ses: ChaoxingSession) -> list:
         data={"courseType": "1", "courseFolderId": "0", "query": "", "superstarClass": "0"},
         headers={"Referer": f"{config.MOOC2ANS}/mooc2-ans/visit/interaction"},
     )
+    resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "lxml")
     courses: list = []
     global_cpi = ""
@@ -90,6 +91,11 @@ def _course_name(div) -> str:
 
 
 def open_study_page(ses: ChaoxingSession, course: Course) -> StudyContext:
+    return ses.shared((course_key(course), "study"), config.STUDY_TTL,
+                      lambda: _read_study_page(ses, course))
+
+
+def _read_study_page(ses: ChaoxingSession, course: Course) -> StudyContext:
     """经 stucoursemiddle 中间页进入学习页，提取 stuenc 并构造作业列表 URL。
 
     work-enc 来自学习页隐藏域 <input id="workEnc">（实测确认，不在跳转 URL 中）。
@@ -99,6 +105,7 @@ def open_study_page(ses: ChaoxingSession, course: Course) -> StudyContext:
     url = (f"{config.STUCOURSE_MIDDLE}?courseid={course.course_id}"
            f"&clazzid={course.clazz_id}&cpi={course.cpi}&ismooc2=1&v=2")
     resp = ses.get(url, headers={"Referer": f"{config.MOOC2ANS}/"}, follow_redirects=True)
+    resp.raise_for_status()
     final_url = str(resp.url)
     m = re.search(r"[?&]enc=([0-9a-f]{32})", final_url)
     stuenc = m.group(1) if m else ""
@@ -115,6 +122,8 @@ def open_study_page(ses: ChaoxingSession, course: Course) -> StudyContext:
         work_list_url = (f"{config.MOOC1}/mooc2/work/list?courseId={course.course_id}"
                          f"&classId={course.clazz_id}&cpi={course.cpi}&ut=s"
                          f"&t={now_ms()}&stuenc={stuenc}&enc={work_enc}")
+    if not stuenc:
+        raise ValueError("无法读取课程入口，请刷新课程")
     return StudyContext(stuenc=stuenc, work_list_url=work_list_url, final_url=final_url)
 
 

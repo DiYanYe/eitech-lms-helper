@@ -1,20 +1,113 @@
-# -*- coding: utf-8 -*-
-"""下载管理页：统计卡 + 任务表（进度/状态）+ 取消（工作线程信号回传）。
+"""单队列顺序派发。待解析的选择占一行，解析后由轻量表格模型展示进度。"""
+from collections import Counter
+from dataclasses import dataclass
 
-任务队列（2026-09-28）：下载进行中收到新任务不中断当前任务，而是追加行排队
-（状态「排队中」），当前任务结束后按入队顺序自动开始；会话失效/风控/取消全部
-时清空队列（红线：风控后不得自动继续发请求）。
-"""
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QHBoxLayout, QHeaderView, QLabel, QProgressBar, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QHeaderView, QLabel, QPushButton, QStyledItemDelegate,
+    QTableView, QWidget,
 )
 
 from app.ui.icons import file_icon
 from app.ui.theme import status_label
 from app.ui.widgets import RoundedHeader, page_shell, stat_card
+
+
+Role = Qt.ItemDataRole
+
+
+@dataclass(slots=True)
+class Task:
+    name: str
+    size: str = ""
+    kind: str = ""
+    status: str = "queued"
+    detail: str = ""
+    progress: int = 0
+
+
+def _tasks(files):
+    return [Task(node.relative_path, node.size_text, node.node_type) for node in files]
+
+
+class TaskTable(QAbstractTableModel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+        self.counts = Counter()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 4
+
+    def headerData(self, section, orientation, role):
+        if orientation == Qt.Horizontal and role == Role.DisplayRole:
+            return ("文件", "大小", "状态", "进度")[section]
+        return None
+
+    def data(self, index, role=Role.DisplayRole):
+        if not index.isValid():
+            return None
+        row, col = self.rows[index.row()], index.column()
+        if role == Role.DisplayRole:
+            if col == 2:
+                return "● " + status_label(row.status)[0]
+            return (row.name, row.size or "—", "", "")[col]
+        if role == Role.ToolTipRole:
+            return row.detail or row.name
+        if role == Role.DecorationRole and col == 0 and row.kind:
+            return file_icon(row.kind)
+        if role == Role.ForegroundRole:
+            if col == 1:
+                return QColor("#8A8378")
+            if col == 2:
+                return QColor(status_label(row.status)[1])
+        return None
+
+    def clear(self):
+        self.beginResetModel()
+        self.rows.clear()
+        self.counts.clear()
+        self.endResetModel()
+
+    def insert(self, row, tasks):
+        if tasks:
+            self.beginInsertRows(QModelIndex(), row, row + len(tasks) - 1)
+            self.rows[row:row] = tasks
+            self.counts.update(t.status for t in tasks)
+            self.endInsertRows()
+
+    def update_status(self, row, status, detail=""):
+        task = self.rows[row]
+        self.counts[task.status] -= 1
+        self.counts[status] += 1
+        if status == "conflict":
+            detail += "。请先备份并移走原文件，或更换下载目录后再试。"
+        task.status, task.detail = status, detail
+        if status in ("done", "updated", "reused"):
+            task.progress = 100
+        self.dataChanged.emit(self.index(row, 2), self.index(row, 3))
+
+
+class ProgressDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        task = index.model().rows[index.row()]
+        painter.save()
+        painter.setRenderHint(painter.RenderHint.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        width = max(1, option.rect.width() - 22)
+        rect = QRectF(option.rect.left() + 10, option.rect.center().y() - 4, width, 8)
+        painter.setBrush(QColor("#336E6A62"))
+        painter.drawRoundedRect(rect, 4, 4)
+        if task.progress:
+            painter.setBrush(QColor("#FDB837" if task.status == "running" else "#9BA79B"))
+            rect.setWidth(width * (min(task.progress, 100) if task.progress >= 0 else 20) / 100)
+            painter.drawRoundedRect(rect, 4, 4)
+        painter.restore()
 
 
 class DownloadPage(QWidget):
@@ -26,13 +119,14 @@ class DownloadPage(QWidget):
         super().__init__(parent)
         self._toast = toast or (lambda s: None)
         self._worker = None
-        self._queue: list = []     # 排队任务：{"files": [...], "worker": w, "start_row": int}
+        self._queue = []
+        self._completed = set()
         self._offset = 0           # 运行中任务在表格中的行偏移（信号 row 为 worker 内部索引）
         self._active_files = 0     # 运行中任务的文件数（导航徽标用）
 
         lay = page_shell(
             self, "下载管理",
-            "顺序下载、文件间随机限速；完成 / 跳过 / 禁止状态与真实下载器一致")
+            "先核对所选目录，再顺序下载。将鼠标移到状态上可查看跳过或冲突原因。")
 
         # ---- 统计卡 ----
         grid = QHBoxLayout()
@@ -41,7 +135,7 @@ class DownloadPage(QWidget):
         for key, caption, color in (("total", "任务总数", None),
                                     ("done", "完成", "#6E6A62"),
                                     ("skip", "跳过", "#6E6A62"),
-                                    ("other", "禁止 / 失败", "#92071C")):
+                                    ("other", "需处理 / 取消", "#92071C")):
             card, value = stat_card(caption)
             if color:
                 value.setStyleSheet(f"color:{color};")
@@ -50,10 +144,13 @@ class DownloadPage(QWidget):
         lay.addLayout(grid)
 
         # ---- 任务表 ----
-        self._table = QTableWidget(0, 4)
-        self._table.setHorizontalHeaderLabels(["文件", "大小", "状态", "进度"])
+        self._table = QTableView()
+        self._model = TaskTable(self)
+        self._table.setModel(self._model)
+        self._table.setItemDelegateForColumn(3, ProgressDelegate(self._table))
         header = RoundedHeader(self._table)
         self._table.setHorizontalHeader(header)
+        header.setResizeContentsPrecision(30)
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
@@ -61,9 +158,9 @@ class DownloadPage(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self._table.verticalHeader().setVisible(False)
         self._table.setShowGrid(False)
-        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self._table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self._table.setIconSize(QSize(22, 22))
         lay.addWidget(self._table, 1)
 
@@ -80,214 +177,159 @@ class DownloadPage(QWidget):
         bottom.addWidget(self._cancel_btn)
         lay.addLayout(bottom)
 
-    # ---------- 任务装载与启动 ----------
-
-    def start_tasks(self, files: list, worker):
-        """MainWindow 构建好 DownloadWorker 后传入：忙碌则排队，空闲立即启动。"""
-        if self._worker is not None and self._worker.isRunning():
-            self._enqueue(files, worker)
+    def start_tasks(self, files, worker, name=""):
+        identity = getattr(worker, "request_key", None)
+        if identity and any(getattr(w, "request_key", None) == identity
+                            for w in [self._worker] + [e["worker"] for e in self._queue]):
+            self._toast("相同的任务正在处理，已合并")
+            return
+        if self._worker is None:
+            self._completed.clear()
+            self._model.clear()
+        tasks = _tasks(files) if files else [Task(name or "正在核对资料")]
+        entry = dict(worker=worker, start_row=self._model.rowCount(), count=len(tasks))
+        self._model.insert(entry["start_row"], tasks)
+        if self._worker is not None:
+            self._queue.append(entry)
+            self._toast("当前任务完成后自动接续")
         else:
-            self._start_fresh(files, worker)
-
-    def _start_fresh(self, files: list, worker):
-        """空闲启动：清空表格（新一批）→ 填表 → 连信号 → 启动。"""
-        self._queue.clear()          # 防御：正常时序下此处队列必为空
-        self._worker = worker
-        self._active_files = len(files)
-        self._offset = 0
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(files))
-        for row, node in enumerate(files):
-            self._fill_row(row, node)
-        self._update_stats()
-        self._emit_badge()
-        self._connect(worker)
+            self._launch(entry)
         self._cancel_btn.show()
         self._cancel_btn.setEnabled(True)
-        self._hint.setText("正在下载…（顺序限速，完成后自动记录）")
-        worker.start()
-
-    def _enqueue(self, files: list, worker):
-        """任务排队：表格末尾追加行（状态「排队中」），当前任务结束后自动开始。"""
-        start_row = self._table.rowCount()
-        self._table.setRowCount(start_row + len(files))
-        for i, node in enumerate(files):
-            self._fill_row(start_row + i, node)
-        self._queue.append({"files": list(files), "worker": worker,
-                            "start_row": start_row})
         self._update_stats()
         self._emit_badge()
-        self._cancel_btn.show()
-        self._cancel_btn.setEnabled(True)
-        self._hint.setText(
-            f"已排队 {len(self._queue)} 个任务…（当前任务完成后自动开始）")
-        self._toast(f"已有下载进行中，新任务（{len(files)} 个文件）已排队")
 
-    def _fill_row(self, row: int, node):
-        name_item = QTableWidgetItem(node.relative_path)
-        name_item.setIcon(file_icon(node.node_type))
-        self._table.setItem(row, 0, name_item)
-        self._table.setItem(row, 1, self._plain(node.size_text or "—", muted=True))
-        self._table.setItem(row, 2, self._status_item("queued"))
-        self._table.setCellWidget(row, 3, self._make_bar())
-
-    def _connect(self, worker):
+    def _launch(self, entry):
+        self._offset = entry["start_row"]
+        self._active_files = entry["count"]
+        worker = self._worker = entry["worker"]
+        if hasattr(worker, "planned"):
+            worker.previous = self._completed.copy()
+            worker.planned.connect(self._planned)
+            worker.discovery.connect(self._on_discovery)
+            self._model.update_status(self._offset, "scanning")
+            self._hint.setText("正在核对目录和下载权限…")
+        else:
+            self._hint.setText("正在下载…")
         worker.task_started.connect(self._on_started)
         worker.task_progress.connect(self._on_progress)
         worker.task_finished.connect(self._on_finished)
         worker.all_finished.connect(self._on_all_finished)
         worker.session_expired.connect(self._on_session_stopped)
         worker.risk_stopped.connect(self._on_risk_stopped)
+        worker.start()
 
-    def _stop_worker(self):
-        if self._worker and self._worker.isRunning():
-            self._worker.request_stop()
-            self._worker.wait(3000)
-        self._worker = None
+    def _on_discovery(self, message):
+        if self._worker and self.sender() is self._worker:
+            self._hint.setText(message)
 
-    def has_active_downloads(self) -> bool:
-        """是否有下载任务进行中或排队（供关闭确认弹窗提示后台继续）。"""
-        return bool(self._queue) or (
-            self._worker is not None and self._worker.isRunning())
+    def _planned(self, nodes):
+        if not self._worker or self.sender() is not self._worker:
+            return
+        tasks = _tasks(nodes)
+        i = self._offset
+        self._model.update_status(i, "queued")
+        self._model.rows[i] = tasks[0]
+        self._model.dataChanged.emit(self._model.index(i, 0), self._model.index(i, 3))
+        self._model.insert(i + 1, tasks[1:])
+        self._active_files = len(nodes)
+        for entry in self._queue:
+            entry["start_row"] += len(nodes) - 1
+        self._hint.setText(f"正在处理 {len(nodes)} 个文件…")
+        self._update_stats()
+        self._emit_badge()
 
-    def shutdown(self):
-        """窗口关闭时停止下载线程并放弃排队任务。"""
+    def has_active_downloads(self):
+        return self._worker is not None or bool(self._queue)
+
+    def shutdown(self, wait=True):
         self._queue.clear()
-        self._stop_worker()
+        worker = self._worker
+        if worker:
+            worker.request_stop()
+            if wait:
+                worker.wait()
+        self._worker = None
+        self._active_files = 0
+        self._model.clear()
+        self._update_stats()
+        self._cancel_btn.hide()
+        self._hint.setText("等待任务…")
+        self.tasks_changed.emit(0)
+        return worker
 
     def _cancel(self):
-        if self._worker and self._worker.isRunning():
-            self._worker.request_stop()
-        self._drain_queue("已取消")
-        self._cancel_btn.setEnabled(False)
-        self._hint.setText("正在取消…（当前文件写完即停，排队任务一并放弃）")
+        self.stop_tasks("已取消")
 
-    def _drain_queue(self, reason: str):
-        """放弃全部排队任务：对应行状态置「已取消」。"""
-        for entry in self._queue:
-            for i in range(len(entry["files"])):
-                self._set_status(entry["start_row"] + i, "cancelled", reason)
-        self._queue.clear()
+    def stop_tasks(self, reason, keys=None):
+        def matches(worker):
+            return keys is None or getattr(worker, "key", None) in keys
+
+        if self._worker and matches(self._worker):
+            self._worker.request_stop()
+            self._hint.setText("正在停止…")
+        for entry in self._queue[:]:
+            if matches(entry["worker"]):
+                for row in range(entry["start_row"], entry["start_row"] + entry["count"]):
+                    self._model.update_status(row, "cancelled", reason)
+                self._queue.remove(entry)
+        if keys is None:
+            self._cancel_btn.setEnabled(False)
+        self._update_stats()
 
     def _emit_badge(self):
-        """导航徽标 = 运行中任务文件数 + 排队任务文件数。"""
-        self.tasks_changed.emit(
-            self._active_files + sum(len(e["files"]) for e in self._queue))
+        self.tasks_changed.emit(self._active_files + sum(e["count"] for e in self._queue))
 
-    # ---------- 工作线程信号回调 ----------
+    def _on_started(self, row):
+        if self._worker and self.sender() is self._worker:
+            self._model.update_status(row + self._offset, "running")
 
-    def _on_started(self, row: int):
-        self._set_status(row + self._offset, "running")
+    def _on_progress(self, row, percent):
+        if self._worker and self.sender() is self._worker:
+            row += self._offset
+            self._model.rows[row].progress = percent
+            index = self._model.index(row, 3)
+            self._model.dataChanged.emit(index, index)
 
-    def _on_progress(self, row: int, percent: int):
-        bar = self._table.cellWidget(row + self._offset, 3)
-        bar = bar.findChild(QProgressBar) if bar else None
-        if not bar:
-            return
-        if percent < 0:      # 服务器未返回 Content-Length：忙碌指示
-            bar.setRange(0, 0)
-        else:
-            bar.setRange(0, 100)
-            bar.setValue(percent)
-
-    def _on_finished(self, row: int, status: str, detail: str):
-        row += self._offset
-        self._set_status(row, status, detail)
-        if status in ("done", "updated"):
-            wrap = self._table.cellWidget(row, 3)
-            bar = wrap.findChild(QProgressBar) if wrap else None
-            if bar:
-                bar.setRange(0, 100)
-                bar.setValue(100)
-                bar.setObjectName("PBarDone")
-                bar.style().unpolish(bar)
-                bar.style().polish(bar)
+    def _on_finished(self, row, status, detail):
+        if self._worker and self.sender() is self._worker:
+            self._model.update_status(row + self._offset, status, detail)
+            self._update_stats()
 
     def _on_session_stopped(self):
-        """会话失效：排队任务持有旧会话不能再跑，先放弃再转发主窗口回登录页。"""
-        self._drain_queue("已取消（会话失效）")
-        self.session_expired.emit()
+        if self._worker and self.sender() is self._worker:
+            self.stop_tasks("会话失效")
+            self.session_expired.emit()
 
-    def _on_risk_stopped(self, message: str):
-        """命中风控（红线：立即停止不硬闯）：排队任务一并放弃，不自动继续请求。"""
-        self._drain_queue("已取消（命中风控）")
-        self.risk_stopped.emit(message)
+    def _on_risk_stopped(self, message):
+        if self._worker and self.sender() is self._worker:
+            self.stop_tasks("命中风控")
+            self.risk_stopped.emit(message)
 
-    def _on_all_finished(self, done: int, skipped: int, other: int):
+    def _on_all_finished(self, done, skipped, other):
+        if self.sender() is not self._worker or not self._worker:
+            return
+        self._worker.wait()
+        self._completed.update(getattr(self._worker, "completed", ()))
+        self._worker = None
         if self._queue:
-            # 队列派发：all_finished 由 run() finally 发出，线程可能尚未完全退出，
-            # 先 wait 收尾再替换引用，避免 QThread 运行中被销毁
-            if self._worker is not None:
-                self._worker.wait(2000)
-            entry = self._queue.pop(0)
-            self._worker = entry["worker"]
-            self._active_files = len(entry["files"])
-            self._offset = entry["start_row"]
-            self._connect(self._worker)
-            self._update_stats()
+            self._launch(self._queue.pop(0))
             self._emit_badge()
-            self._cancel_btn.setEnabled(True)
-            self._hint.setText("上一任务完成，开始下一任务…（顺序限速）")
-            self._worker.start()
             return
         self._active_files = 0
         self._update_stats()
-        done_n = int(self._stats["done"].text() or 0)
-        skip_n = int(self._stats["skip"].text() or 0)
         self._cancel_btn.hide()
-        self._hint.setText(
-            f"本轮任务已结束：完成 {done_n} · 跳过 {skip_n} · 禁止/失败 "
-            f"{int(self._stats['other'].text() or 0)}"
-            f"（文件保存在「资料下载」页设置的目录）")
-        self._toast(f"下载结束：完成 {done_n} · 跳过 {skip_n}")
+        n = {key: label.text() for key, label in self._stats.items()}
+        self._hint.setText(f"本轮任务已结束，完成 {n['done']} · 跳过 {n['skip']} · 需处理或取消 {n['other']}")
+        self._toast(self._hint.text())
         self.tasks_changed.emit(0)
 
-    # ---------- 杂项 ----------
-
-    def _make_bar(self) -> QWidget:
-        wrap = QWidget()
-        lay = QHBoxLayout(wrap)
-        lay.setContentsMargins(0, 0, 8, 0)
-        bar = QProgressBar()
-        bar.setObjectName("PBar")
-        bar.setTextVisible(False)
-        bar.setRange(0, 100)
-        bar.setValue(0)
-        lay.addWidget(bar, 1, Qt.AlignmentFlag.AlignVCenter)
-        return wrap
-
-    def _plain(self, text: str, muted: bool = False) -> QTableWidgetItem:
-        item = QTableWidgetItem(text)
-        if muted:
-            item.setForeground(QColor("#8A8378"))
-        return item
-
-    def _status_item(self, status: str) -> QTableWidgetItem:
-        text, color = status_label(status)
-        item = QTableWidgetItem(f"● {text}")
-        item.setForeground(QColor(color))
-        return item
-
-    def _set_status(self, row: int, status: str, detail: str = ""):
-        item = self._status_item(status)
-        if detail:
-            item.setToolTip(detail)
-        self._table.setItem(row, 2, item)
-
     def _update_stats(self):
-        # 从表格实时统计（worker 异步改状态，避免双份状态源）
-        done = skip = other = 0
-        total = self._table.rowCount()
-        for row in range(total):
-            item = self._table.item(row, 2)
-            text = item.text() if item else ""
-            if "完成" in text or "更新" in text:
-                done += 1
-            elif "跳过" in text:
-                skip += 1
-            elif "取消" in text or "失败" in text or "禁止" in text:
-                other += 1
-        self._stats["total"].setText(str(total))
+        counts = self._model.counts
+        done = sum(counts[s] for s in ("done", "updated", "reused"))
+        skip = sum(v for s, v in counts.items() if s.startswith("skip"))
+        other = sum(counts[s] for s in ("conflict", "forbidden", "failed", "cancelled"))
+        self._stats["total"].setText(str(self._model.rowCount()))
         self._stats["done"].setText(str(done))
         self._stats["skip"].setText(str(skip))
         self._stats["other"].setText(str(other))

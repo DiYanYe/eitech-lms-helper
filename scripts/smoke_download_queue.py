@@ -80,8 +80,7 @@ class FakeWorker(QThread):
 
 
 def row_status(page, row: int) -> str:
-    item = page._table.item(row, 2)
-    return item.text() if item else ""
+    return page._model.index(row, 2).data() or ""
 
 
 def main():
@@ -95,12 +94,12 @@ def main():
     files_b = [FakeNode("B/1.doc"), FakeNode("B/2.doc"), FakeNode("B/3.doc")]
     wa = FakeWorker(files_a, ms_per_file=80)
     page.start_tasks(files_a, wa)
-    check("A 立即启动：表格 2 行", page._table.rowCount() == 2)
+    check("A 立即启动：表格 2 行", page._model.rowCount() == 2)
     check("A 启动后 has_active=True", page.has_active_downloads())
 
     wb = FakeWorker(files_b, ms_per_file=60)
     page.start_tasks(files_b, wb)   # A 运行中 → 应入队而非打断
-    check("B 入队：表格追加为 5 行", page._table.rowCount() == 5)
+    check("B 入队：表格追加为 5 行", page._model.rowCount() == 5)
     check("B 行状态「排队中」", "排队中" in row_status(page, 2))
     check("B 未被启动（排队等候）", not wb.isRunning())
     check("B 入队不触碰 A（未 request_stop）", not wa.stop_requested)
@@ -112,7 +111,7 @@ def main():
     wait_until(lambda: not page.has_active_downloads())
     check("B 完成后全部结束", not page.has_active_downloads())
     check("A 全程未被中断", not wa.stop_requested)
-    check("行保留为会话历史（仍 5 行）", page._table.rowCount() == 5)
+    check("行保留为会话历史（仍 5 行）", page._model.rowCount() == 5)
     check("结束：取消按钮隐藏", page._cancel_btn.isHidden())
     check("结束：徽标归零", badges[-1] == 0)
     check("结束 hint 汇总", "本轮任务已结束" in page._hint.text())
@@ -123,10 +122,10 @@ def main():
     files_d = [FakeNode("D/1.pdf")]
     wc = FakeWorker(files_c, ms_per_file=150)
     page.start_tasks(files_c, wc)
-    check("C 空闲启动：表格清空重填 3 行", page._table.rowCount() == 3)
+    check("C 空闲启动：表格清空重填 3 行", page._model.rowCount() == 3)
     wd = FakeWorker(files_d, ms_per_file=50)
     page.start_tasks(files_d, wd)
-    check("D 入队：4 行", page._table.rowCount() == 4)
+    check("D 入队：4 行", page._model.rowCount() == 4)
     check("D 行「排队中」", "排队中" in row_status(page, 3))
     page._cancel()   # 取消全部：停止 C + 放弃 D
     check("取消全部：D 行「已取消」", "已取消" in row_status(page, 3))

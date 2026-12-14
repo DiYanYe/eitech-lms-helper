@@ -10,6 +10,7 @@
 """
 import json
 import re
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -18,6 +19,7 @@ from urllib.parse import quote
 from bs4 import BeautifulSoup
 
 from app import config
+from app.core.api.courses import course_key, open_study_page
 from app.core.session import ChaoxingSession
 
 # toOpen('name','type',dataId,'loadurl','objectId','url',flag,source,'clazzid','enc','video_type','t','')
@@ -27,7 +29,7 @@ _TOOPEN_RE = re.compile(
     r"\s*(\d+)\s*,\s*(\d+)\s*,\s*'([^']*)'\s*,\s*'([^']*)'"
 )
 _TOTAL_RE = re.compile(r"当前页共\s*(\d+)\s*个")          # 注意：这是“每页条数”，不是该层总数
-_TOTALPAGES_RE = re.compile(r'id="totalPages"[^>]*value="(\d+)"')  # 层 HTML 隐藏域，总页数
+_CLICK = re.compile(r"toOpen\(")
 
 # 平台上传时间（2026-09-28 探针实测：li.dataBody_time_stu，文本形如 "09-07  08:29"，无年份）
 # 注意：日与时间之间用 [\sT]* 紧贴匹配，不能写成 \s*日? 后再接 [\sT]+（贪婪 \s* 会吞掉分隔空格，
@@ -53,8 +55,8 @@ class MaterialNode:
     is_down: bool             # 教师是否允许下载（isdown 属性；0=平台不提供下载按钮）
     size_text: str
     relative_path: str        # 相对“资料”根的路径（含文件名，/ 分隔）
-    loadurl: str = ""
-    url: str = ""
+    loadurl: str = field(default="", repr=False, compare=False)
+    url: str = field(default="", repr=False, compare=False)
     special: bool = False
     remote_mtime: int = None  # 平台上传时间（Unix 秒；解析失败为 None）
     remote_time_text: str = ""  # 平台时间原文（用于排查/展示）
@@ -78,7 +80,7 @@ def root_url(course, stuenc: str) -> str:
 
 
 def _folder_url(base: str, folder: MaterialNode, enc: str) -> str:
-    return (f"{base}&dataName={quote(folder.name)}&dataId={folder.data_id}"
+    return (f"{base}&dataName={quote(folder.name, safe='')}&dataId={folder.data_id}"
             f"&type=1&parent=&flag=0&enc={enc}&microTopicId=0"
             f"&t={int(time.time() * 1000)}&isAjax=isAjax")
 
@@ -86,7 +88,7 @@ def _folder_url(base: str, folder: MaterialNode, enc: str) -> str:
 def _extract_html(resp_text: str) -> str:
     """遍历 XHR 响应可能是 HTML 片段或 JSON 包装，统一取出含 dataBody 的 HTML。"""
     text = (resp_text or "").strip()
-    if "dataBody" in text:
+    if not text.startswith(("{", "[")):
         return text
     try:
         obj = json.loads(text)
@@ -148,11 +150,15 @@ def _parse_time_text(text: str):
 def _extract_row_time(ul) -> tuple:
     """从资料行提取平台上传时间 → (epoch|None, 原文)。
 
-    候选顺序：行属性（data-* 且含 time/date 关键字）→ li 元素（class 含 time/date/upload）
+    优先使用实测的上传时间列。无该列时才考虑行属性和其他时间列
     → 行全文日期正则兜底（先剔除文件名，避免文件名里的日期误判）。
     任何失败都返回 (None, "")，绝不影响主解析。
     """
-    for key, val in ul.attrs.items():
+    column = ul.find("li", class_="dataBody_time_stu")
+    if column is not None:
+        text = column.get_text(" ", strip=True)
+        return _parse_time_text(text), text
+    for key in ul.attrs:
         if key.startswith("data-") and _TIME_HINT_RE.search(key):
             text = _attr(ul.attrs, key)
             ts = _parse_time_text(text)
@@ -176,9 +182,28 @@ def _extract_row_time(ul) -> tuple:
     return None, ""
 
 
+def _object_id(value):
+    value = value.strip()
+    if value.lower() in {"null", "none", "undefined", "-1"} or not value.strip("0-"):
+        return ""
+    return value
+
+
 def parse_datalist(html: str, parent_path: str = ""):
     """解析资料列表 HTML → (节点列表, coursedata_enc)。"""
+    nodes, enc, _ = _parse_page(html, parent_path)
+    return nodes, enc
+
+
+def _parse_page(html, parent_path):
     soup = BeautifulSoup(html, "lxml")
+    pages = soup.find("input", id="totalPages")
+    declared = None
+    if pages is not None:
+        text = _attr(pages.attrs, "value")
+        if not text.isdecimal():
+            raise ValueError("无法识别资料列表的总页数")
+        declared = int(text)
     nodes: list = []
     enc = ""
     for ul in soup.select("ul.dataBody_td"):
@@ -186,25 +211,30 @@ def parse_datalist(html: str, parent_path: str = ""):
         ntype = _attr(attrs, "type")
         data_id = _attr(attrs, "id")
         name = _attr(attrs, "dataname") or "未命名"
-        is_down = _attr(attrs, "isdown", "1") == "1"
-        size_li = ul.select_one("li.dataBody_size_stu")
+        is_down = _attr(attrs, "isdown", "1" if ntype == FOLDER_TYPE else "0") == "1"
+        size_li = ul.find("li", class_="dataBody_size_stu")
         size_text = size_li.get_text(" ", strip=True) if size_li else ""
         remote_ts, remote_text = _extract_row_time(ul)
-        object_id = loadurl = url = ""
-        m = _TOOPEN_RE.search(str(ul))
+        object_id = _object_id(_attr(attrs, "objectid"))
+        loadurl = url = ""
+        click = ul.get("onclick") or ""
+        if "toOpen" not in click:
+            target = ul.find(attrs={"onclick": _CLICK})
+            click = target.get("onclick") if target else (str(ul) if not enc else "")
+        m = _TOOPEN_RE.search(click)
         if m:
             loadurl = m.group(4).replace("\\'", "'")
-            object_id = m.group(5).replace("\\'", "'")
+            object_id = _object_id(m.group(5).replace("\\'", "'")) or object_id
             url = m.group(6).replace("\\'", "'")
             enc = enc or m.group(10)
         nodes.append(MaterialNode(
             name=name, node_type=ntype, data_id=data_id, object_id=object_id,
             is_down=is_down, size_text=size_text,
-            relative_path=f"{parent_path}{name}",
+            relative_path=parent_path + name.replace("/", "_"),
             loadurl=loadurl, url=url, special=(ntype in SPECIAL_TYPES),
             remote_mtime=remote_ts, remote_time_text=remote_text,
         ))
-    return nodes, enc
+    return nodes, enc, declared
 
 
 def _fetch_paged(ses: ChaoxingSession, first_url: str, referer: str, parent_path: str = ""):
@@ -217,31 +247,38 @@ def _fetch_paged(ses: ChaoxingSession, first_url: str, referer: str, parent_path
     - complete=False：达到 MAX_PAGES 仍未终止（调用方应告警，可能漏文件）
     """
     resp = ses.get(first_url, headers={"Referer": referer})
+    resp.raise_for_status()
     html = _extract_html(resp.text)
-    nodes, enc = parse_datalist(html, parent_path)
-    m = _TOTALPAGES_RE.search(html)
-    total_pages = int(m.group(1)) if m else 0
+    nodes, enc, declared = _parse_page(html, parent_path)
+    total_pages = declared or 0
     seen = {n.data_id for n in nodes if n.data_id}
-    complete = True
+    complete = bool(nodes or declared is not None or any(
+        marker in html for marker in ("暂无资料", "暂无数据", "没有资料", "空文件夹")))
 
     def fetch_page(page: int):
+        nonlocal enc
         r = ses.get(f"{first_url}&{config.PAGES_PARAM}={page}",
                     headers={"Referer": referer})
-        page_nodes, _ = parse_datalist(_extract_html(r.text), parent_path)
-        new = [n for n in page_nodes if n.data_id and n.data_id not in seen]
-        if new:
-            seen.update(n.data_id for n in new)
-            nodes.extend(new)
+        r.raise_for_status()
+        page_nodes, page_enc = parse_datalist(_extract_html(r.text), parent_path)
+        enc = enc or page_enc
+        new = []
+        for n in page_nodes:
+            if n.data_id and n.data_id not in seen:
+                seen.add(n.data_id)
+                new.append(n)
+        nodes.extend(new)
         return page_nodes, new
 
     if total_pages > 1:
         for page in range(2, min(total_pages, config.MAX_PAGES) + 1):
             _, new = fetch_page(page)
             if not new:
+                complete = False
                 break
         if total_pages > config.MAX_PAGES:
             complete = False
-    elif len(nodes) >= config.PAGE_SIZE:
+    elif declared is None and len(nodes) >= config.PAGE_SIZE:
         # 兜底：无 totalPages 域但满页 → 持续翻页直到不满页 / 无新行
         page = 1
         while page < config.MAX_PAGES:
@@ -257,11 +294,14 @@ def _fetch_paged(ses: ChaoxingSession, first_url: str, referer: str, parent_path
 def fetch_tree(ses: ChaoxingSession, course, stuenc: str) -> MaterialTree:
     """递归拉取整棵资料树（文件夹逐级 XHR + 按 totalPages 翻页 + 完整性对账）。"""
     base = root_url(course, stuenc)
-    roots, enc, _, _ = _fetch_paged(ses, base, base)
+    roots, enc, _, root_complete = _fetch_paged(ses, base, base)
     todos: list = []
     if not enc:
         todos.append("根页面未提取到 coursedata-enc（toOpen 解析失败）")
-    totals_match = True
+    totals_match = root_complete
+    if not root_complete:
+        todos.append("根目录分页未完成")
+    visited = set()
 
     all_nodes: list = []
 
@@ -269,7 +309,12 @@ def fetch_tree(ses: ChaoxingSession, course, stuenc: str) -> MaterialTree:
         nonlocal totals_match
         for nd in nodes:
             all_nodes.append(nd)
-            if nd.node_type == FOLDER_TYPE and nd.data_id and enc:
+            if nd.node_type == FOLDER_TYPE and nd.data_id and enc and nd.is_down:
+                if nd.data_id in visited:
+                    totals_match = False
+                    todos.append("目录重复或循环，已停止该分支")
+                    continue
+                visited.add(nd.data_id)
                 children, _, _tp, complete = _fetch_paged(
                     ses, _folder_url(base, nd, enc), base,
                     parent_path=f"{nd.relative_path}/")
@@ -286,3 +331,138 @@ def fetch_tree(ses: ChaoxingSession, course, stuenc: str) -> MaterialTree:
                         total_declared=len(roots), todos=todos,
                         totals_match=totals_match, pagination_param=config.PAGES_PARAM,
                         roots=roots)
+
+
+def selectable(node):
+    return bool(node.data_id and node.is_down and not node.special
+                and node.node_type not in SPECIAL_TYPES)
+
+
+@dataclass
+class Selection:
+    """课程内按资料 ID 路径记勾选例外。未知子节点继承最近一级规则。"""
+    default: bool = True
+    rules: dict = field(default_factory=dict)
+
+    def copy(self):
+        return Selection(self.default, self.rules.copy())
+
+    def includes(self, path):
+        while path:
+            if path in self.rules:
+                return self.rules[path]
+            path = path[:-1]
+        return self.default
+
+    def set(self, path, on):
+        if not path:
+            self.default = on
+            self.rules.clear()
+            return
+        self.rules = {p: val for p, val in self.rules.items() if p[:len(path)] != path}
+        if self.includes(path[:-1]) != on:
+            self.rules[path] = on
+
+    def descend(self, path):
+        return self.includes(path) or any(v and p[:len(path)] == path for p, v in self.rules.items())
+
+
+# 快照只存渲染所需字段。不得将 enc、直链、原始 HTML 或会话写入数据库。
+_COLUMNS = ("name", "node_type", "data_id", "object_id", "is_down", "size_text",
+            "relative_path", "special", "remote_mtime", "remote_time_text")
+
+
+class Catalog:
+    """同一门课的逐层查询。磁盘快照只供展示，下载从当前会话的列表解析。"""
+
+    def __init__(self, session, course, storage):
+        self.session = session
+        self.course = course
+        self.key = course_key(course)
+        self.storage = storage
+        self.base = ""
+        self.enc = ""
+
+    def _key(self, folder):
+        return (self.session.account, self.key,
+                f"{folder.data_id}|{folder.relative_path}" if folder else "")
+
+    def snapshot(self, folder):
+        if not self.storage:
+            return None
+        cached = self.storage.cached_layer(*self._key(folder))
+        if cached:
+            fetched, rows = cached
+            return fetched, [MaterialNode(**{col: row[col] for col in _COLUMNS}) for row in rows]
+        return None
+
+    def read(self, folder=None):
+        if folder and (not selectable(folder) or folder.node_type != FOLDER_TYPE):
+            raise ValueError("无效的资料文件夹")
+        if not self.base:
+            ctx = open_study_page(self.session, self.course)
+            self.base = root_url(self.course, ctx.stuenc)
+        if folder and not self.enc:
+            self.read()
+            if not self.enc:
+                raise ValueError("未获取到资料目录授权，请刷新课程")
+
+        def fetch():
+            url = _folder_url(self.base, folder, self.enc) if folder else self.base
+            prefix = folder.relative_path + "/" if folder else ""
+            rows, enc, _, complete = _fetch_paged(self.session, url, self.base, prefix)
+            if not complete:
+                raise ValueError("目录分页不完整，请刷新后重试")
+            if not folder and not enc and any(n.node_type == FOLDER_TYPE and selectable(n) for n in rows):
+                raise ValueError("资料目录授权缺失，请刷新课程")
+            self.session.check()
+            if self.storage:
+                payload = [{col: getattr(n, col) for col in _COLUMNS} for n in rows]
+                try:
+                    self.storage.cache_layer(*self._key(folder), payload)
+                except sqlite3.Error:
+                    # 快照写入失败只影响下次首屏，下载索引的写入仍须严格检查。
+                    self.storage = None
+            return rows, enc
+
+        shared_key = (self.key, "listing", self._key(folder)[2])
+        nodes, enc = self.session.shared(shared_key, config.LISTING_TTL, fetch)
+        if not folder:
+            self.enc = enc
+        return nodes
+
+    def read_path(self, path):
+        # 展开缓存中的目录时逐级核对新列表，已被移除或禁用的旧目录不能继续访问。
+        if len(set(path)) != len(path):
+            raise ValueError("检测到目录循环，请刷新课程")
+        nodes = self.read()
+        for data_id in path:
+            folder = next((n for n in nodes if n.data_id == data_id), None)
+            if not folder or not selectable(folder) or folder.node_type != FOLDER_TYPE:
+                raise ValueError("目录已变更，请刷新上级目录")
+            nodes = self.read(folder)
+        return nodes
+
+    def collect(self, selection, progress=None):
+        """只进入选中的分支，显式区分空文件夹与文件。目录循环不允许静默漏项。"""
+        result, seen, folders = [], set(), set()
+        todo = [(node, ()) for node in reversed(self.read())]
+        while todo:
+            self.session.check()
+            node, parent = todo.pop()
+            if not selectable(node):
+                continue
+            path = parent + (node.data_id,)
+            if node.node_type == FOLDER_TYPE:
+                if not selection.descend(path):
+                    continue
+                if node.data_id in folders:
+                    raise ValueError("检测到重复的文件夹，请刷新后重试")
+                folders.add(node.data_id)
+                if progress:
+                    progress(len(folders), len(result))
+                todo.extend((child, path) for child in reversed(self.read(node)))
+            elif selection.includes(path) and (node.data_id, node.relative_path) not in seen:
+                result.append(node)
+                seen.add((node.data_id, node.relative_path))
+        return result

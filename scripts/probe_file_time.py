@@ -5,11 +5,10 @@
 用法：
   python scripts/probe_file_time.py                       # 默认课程：计算机组成原理
   python scripts/probe_file_time.py --course 课程名
-  python scripts/probe_file_time.py --rows 5              # 多打印几行原始 HTML
+  python scripts/probe_file_time.py --rows 5              # 多打印几行时间信息
 
 只读探测：仅 GET/HEAD，不下载文件、不写任何文件（登录成功会缓存 Cookie，与 GUI 行为一致）。
-输出只到控制台；原始 HTML 可能含个人信息，不写入仓库文档，只把字段结论沉淀进
-docs/接口实测文档.md。
+输出只到控制台，仅展示结构、时间线索和必要的响应头。
 """
 import argparse
 import re
@@ -56,40 +55,35 @@ def bootstrap():
 
 
 def dump_rows(html: str, limit: int):
-    """打印前 N 行原始 HTML + 行内 li 元素清单 + 时间线索扫描。"""
+    """只打印结构与时间线索，避开 HTML 中的签名及授权参数。"""
     soup = BeautifulSoup(html, "lxml")
     rows = soup.select("ul.dataBody_td")
-    print(f"\n[2] 根层共 {len(rows)} 行；下面打印前 {min(limit, len(rows))} 行原始 HTML")
+    print(f"\n[2] 本层共 {len(rows)} 行，检查前 {min(limit, len(rows))} 行")
     for i, ul in enumerate(rows[:limit]):
-        print(f"\n---- 行 {i + 1} 原始 HTML（截断 4000 字符）----")
-        print(str(ul)[:4000])
         print(f"---- 行 {i + 1} 元素清单 ----")
-        print(f"  ul.attrs = {ul.attrs}")
+        print(f"  ul 属性名 = {sorted(ul.attrs)}")
         for li in ul.find_all("li"):
-            print(f"  li class={li.get('class')} attrs={ {k: v for k, v in li.attrs.items() if k != 'class'} }"
-                  f" text={li.get_text(' ', strip=True)[:80]!r}")
+            print(f"  li class={li.get('class')} 属性名={sorted(li.attrs)}")
 
     print("\n[3] 时间线索扫描（全行 HTML 关键字定位）")
     raw = str(rows[0]) if rows else html
     for kw in _TIME_HINTS:
         idx = raw.find(kw)
         if idx > -1:
-            print(f"  线索“{kw}”@{idx}: ...{raw[max(0, idx - 120):idx + 160]}...")
+            print(f"  线索“{kw}”@{idx}")
 
 
 def dump_toopen(html: str):
-    """打印 toOpen 的全部 13 个参数，确认第 11/12/13 位是否含时间戳。"""
+    """检查 toOpen 末尾三个参数是否可能为时间戳。"""
     soup = BeautifulSoup(html, "lxml")
-    print("\n[4] toOpen 全参数（前 3 行）")
+    print("\n[4] toOpen 参数中可能为时间戳的位置（前 3 行）")
     for i, ul in enumerate(soup.select("ul.dataBody_td")[:3]):
         m = _TOOPEN_FULL_RE.search(str(ul))
         if not m:
             print(f"  行 {i + 1}: toOpen 未匹配（可能无 onclick）")
             continue
-        names = ["name", "type", "dataId", "loadurl", "objectId", "url",
-                 "flag", "source", "clazzid", "enc", "arg11", "arg12", "arg13"]
-        print(f"  行 {i + 1}: " + " | ".join(
-            f"{n}={m.group(j + 1)[:60]!r}" for j, n in enumerate(names)))
+        positions = [j for j in (11, 12, 13) if re.fullmatch(r"\d{10}|\d{13}", m.group(j))]
+        print(f"  行 {i + 1}: {positions}")
 
 
 def probe_cldisk(ses, course, node, base):
@@ -100,11 +94,7 @@ def probe_cldisk(ses, course, node, base):
         print(f"  resolve 失败：{meta}")
         return
     print(f"  直链域名：{direct.split('/')[2]}（路径与签名参数不打印）")
-    try:
-        resp = ses.request("HEAD", direct, headers={"Referer": f"{config.MOOC1}/"})
-    except RiskControlError as e:
-        print(f"  HEAD 命中风控：{e}")
-        return
+    resp = ses.request("HEAD", direct, headers={"Referer": f"{config.MOOC1}/"})
     print(f"  HEAD HTTP {resp.status_code}")
     for key in ("last-modified", "etag", "content-length", "content-type",
                 "content-disposition", "date", "accept-ranges"):
@@ -115,13 +105,13 @@ def probe_cldisk(ses, course, node, base):
 def main() -> int:
     ap = argparse.ArgumentParser(description="资料行时间字段 + cldisk 响应头探针")
     ap.add_argument("--course", default="计算机组成原理", help="课程名（模糊匹配）")
-    ap.add_argument("--rows", type=int, default=3, help="打印原始 HTML 的行数")
+    ap.add_argument("--rows", type=int, default=3, help="检查时间字段的行数")
     args = ap.parse_args()
 
     try:
         ses, course_list = bootstrap()
     except Exception as e:
-        print(f"[FAIL] 会话获取失败：{e}")
+        print(f"[FAIL] 会话获取失败：{type(e).__name__}")
         return 1
 
     try:
@@ -154,14 +144,14 @@ def main() -> int:
                        and n.is_down and n.data_id and not n.special), None)
         if target is None:
             folder = next((n for n in nodes
-                           if n.node_type == materials_api.FOLDER_TYPE and n.data_id and enc), None)
+                           if n.node_type == materials_api.FOLDER_TYPE and materials_api.selectable(n) and enc), None)
             if folder:
                 print(f"\n[4.5] 根层无文件，下钻文件夹「{folder.name}」（dataId={folder.data_id}）")
                 furl = materials_api._folder_url(base, folder, enc)
                 r2 = ses.get(furl, headers={"Referer": base})
                 html2 = materials_api._extract_html(r2.text)
                 dump_rows(html2, args.rows)
-                nodes = materials_api.parse_datalist(html2)[0]
+                nodes = materials_api.parse_datalist(html2, folder.relative_path + "/")[0]
                 target = next((n for n in nodes if not n.children
                                and n.node_type != materials_api.FOLDER_TYPE
                                and n.is_down and n.data_id and not n.special), None)
@@ -182,6 +172,8 @@ def main() -> int:
     except SessionExpiredError as e:
         print(f"[FAIL] 登录态失效：{e}")
         return 1
+    finally:
+        ses.close()
 
 
 if __name__ == "__main__":

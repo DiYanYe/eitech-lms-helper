@@ -11,7 +11,7 @@
   · 三色语义：红＝品牌/需行动/禁止；琥珀＝进行中/注意；灰＝完成/无需动作。全界面仅这三个色相。
   交互约定：
   · 未登录时主界面即登录引导；登录成功自动进入资料下载（导航栏不常驻登录项）
-  · "浏览器打开 / 双击作业"直接调用系统浏览器，不弹窗
+  · 桌面端直接调用系统浏览器。演示页只打开本地模拟内容，不访问平台。
   · 更改下载目录 → 弹出系统目录选择对话框（Demo 用浏览器原生 webkitdirectory 选择器模拟）
 -->
 <style>
@@ -141,8 +141,8 @@ select.sel:hover{border-color:var(--brand)}
 .dir-box .dir-label{font-size:12px;color:var(--muted);flex:none}
 .dir-box .dir-path{font-family:Consolas,monospace;font-size:12px;white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis;max-width:300px}
-.tree-card{margin-top:14px;padding:6px 0;overflow:auto;max-height:calc(100vh - 320px)}
-.tree{list-style:none;font-size:13.5px}
+.tree-card{margin-top:14px;padding-bottom:6px;overflow:auto;max-height:max(180px,calc(100vh - 320px))}
+.tree{list-style:none;font-size:13.5px;min-width:610px}
 .tree ul{list-style:none;padding-left:26px;position:relative}
 .tree ul::before{content:"";position:absolute;left:11px;top:0;bottom:0;width:1px;background:var(--line)}
 .tree-row{display:flex;align-items:center;gap:8px;padding:7px 18px 7px 12px;cursor:default;
@@ -158,7 +158,7 @@ select.sel:hover{border-color:var(--brand)}
 .cbx.on{background:var(--brand);border-color:var(--brand)}
 .cbx.on::after{content:"";width:8px;height:5px;border-left:2px solid #fff;border-bottom:2px solid #fff;
   transform:rotate(-45deg) translate(0,-1px)}
-.cbx.half{background:var(--brand);border-color:var(--brand)}
+.cbx.half{background:var(--amber);border-color:var(--amber-ink)}
 .cbx.half::after{content:"";width:8px;height:2px;background:#fff;border-radius:1px}
 .cbx.disabled{background:var(--gray-16);border-color:var(--line);cursor:not-allowed}
 .node-ico{width:24px;display:grid;place-items:center;flex:none}
@@ -168,13 +168,22 @@ select.sel:hover{border-color:var(--brand)}
 .fico-badge{width:22px;height:22px;border-radius:6px;display:inline-flex;align-items:center;
   justify-content:center;font-size:7.5px;font-weight:800;color:#6E6A62;background:var(--gray-16);
   border:1px solid var(--line);flex:none;letter-spacing:.2px;line-height:1}
-.node-name{font-weight:500}
+.node-name{font-weight:500;flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tree-head{position:sticky;top:0;background:#fff;z-index:1;border-bottom:1px solid var(--line);color:var(--muted)}
+.tree-head .node-name{padding-left:24px}
+.tree-head span{font-weight:600}
+.tree-head:hover{background:#fff}
+.dir-box{flex:1;min-width:258px}
+.dir-box .dir-path{flex:1;min-width:0}
+.hw-table .group th{background:var(--gray-16);cursor:default;font-size:13px}
+.hw-table .group.red th{color:var(--brand);background:var(--brand-08)}
+.hw-table .group.amber th{color:var(--amber-ink);background:var(--amber-18)}
 .tree-row.folder>.node-name{font-weight:700}
 .node-size{width:96px;text-align:center;color:var(--muted);font-size:12.5px;flex:none;
   font-variant-numeric:tabular-nums}
 .node-time{width:116px;text-align:center;color:var(--muted);font-size:12.5px;flex:none;
   font-variant-numeric:tabular-nums}
-.node-note{margin-left:auto;font-size:12px;color:var(--gray);flex:none;padding:0 10px}
+.node-note{width:146px;text-align:center;font-size:12px;color:var(--muted);flex:none}
 .node-note.warn{color:var(--brand)}
 .tree-foot{margin-top:14px;display:flex;align-items:center;gap:12px;padding:14px 20px}
 .tree-foot .sum{font-size:13.5px}
@@ -253,11 +262,12 @@ select.sel:hover{border-color:var(--brand)}
     <!-- 资料下载 -->
     <section class="page" id="page-materials">
       <div class="page-title">资料下载</div>
-      <div class="page-hint">勾选需要下载的文件；教师课件与未开放下载项不可勾选（平台权限，助手不会强行获取）</div>
+      <div class="page-hint">点箭头展开，点行勾选。默认包含未展开的文件夹，教师课件与未开放项自动排除。</div>
       <div class="toolbar" style="margin-top:16px">
         <select class="sel" id="course-sel" onchange="renderMaterials()"></select>
         <button class="btn btn-ghost" id="sel-all" onclick="selectAll()">全选</button>
-        <button class="btn btn-ghost" onclick="openCourseInBrowser()" title="在系统浏览器中打开当前课程的资料页">🌐 浏览器打开</button>
+        <button class="btn btn-ghost" onclick="renderMaterials();toast('已刷新示例目录，保留勾选')">⟳ 刷新</button>
+        <button class="btn btn-ghost" onclick="openCourseInBrowser()" title="在新标签页打开本地资料示例">🌐 浏览器打开</button>
         <div class="divider"></div>
         <div class="dir-box">
           <span class="dir-label">下载到</span>
@@ -279,12 +289,12 @@ select.sel:hover{border-color:var(--brand)}
     <!-- 下载管理 -->
     <section class="page" id="page-downloads">
       <div class="page-title">下载管理</div>
-      <div class="page-hint">顺序下载、文件间随机限速；完成 / 跳过 / 禁止状态与真实下载器一致</div>
+      <div class="page-hint">先核对所选目录，再顺序处理。悬停可查看状态说明。此处使用模拟结果，不写入文件。</div>
       <div class="stat-mini-grid">
         <div class="card stat-mini"><div class="num" id="st-total">0</div><div class="lab">任务总数</div></div>
         <div class="card stat-mini"><div class="num" id="st-done" style="color:#6E6A62">0</div><div class="lab">完成</div></div>
         <div class="card stat-mini"><div class="num" id="st-skip" style="color:#6E6A62">0</div><div class="lab">跳过</div></div>
-        <div class="card stat-mini"><div class="num" id="st-other" style="color:var(--brand)">0</div><div class="lab">禁止 / 失败</div></div>
+        <div class="card stat-mini"><div class="num" id="st-other" style="color:var(--brand)">0</div><div class="lab">需处理 / 取消</div></div>
       </div>
       <div class="card" style="margin-top:14px;overflow:auto">
         <table class="dl-table" id="dl-table">
@@ -303,7 +313,10 @@ select.sel:hover{border-color:var(--brand)}
     <!-- 作业列表 -->
     <section class="page" id="page-homework">
       <div class="page-title">作业列表</div>
-      <div class="page-hint">按课程汇总；<b>双击任意作业直接在浏览器中打开作业页面</b>（红色=需立即行动，琥珀=等待中，灰=无需动作）</div>
+      <div class="page-hint">按状态分组，未交置顶。双击作业在浏览器中打开本地示例。</div>
+      <div class="toolbar" style="justify-content:flex-end;margin-top:12px">
+        <button class="btn btn-ghost" onclick="renderHomework();toast('已刷新示例作业')">⟳ 刷新</button>
+      </div>
       <div class="card" style="margin-top:14px;overflow:auto">
         <table class="hw-table">
           <thead><tr><th>课程</th><th>作业</th><th>状态</th><th>时间</th></tr></thead>
@@ -319,7 +332,7 @@ select.sel:hover{border-color:var(--brand)}
 
 <script>
 "use strict";
-/* ================= 模拟数据（与 PySide6 版 mock_data 一致） ================= */
+/* ================= 独立的本地演示数据 ================= */
 const COURSES = [
   { id:"101", clazz:"20001", cpi:"9001", name:"计算机组成原理" },
   { id:"102", clazz:"20002", cpi:"9001", name:"数据结构与算法" },
@@ -327,12 +340,12 @@ const COURSES = [
 ];
 let _nid = 0;
 const F = (name, size, o = {}) => ({ id:++_nid, name, size, type:name.split(".").pop().toLowerCase(), isdown:true, ...o });
-const D = (name, children, o = {}) => ({ id:++_nid, name, size:"", type:"afolder", children, isdown:true, ...o });
+const D = (name, children, o = {}) => ({ id:++_nid, name, size:"", type:"afolder", children, _open:false, isdown:true, ...o });
 const MATERIALS = {
   "计算机组成原理": [
     F("课程教学大纲.pdf","1.2MB",{time:"09-01 10:24"}),
-    D("第1章 计算机系统概述",[ F("1.1 课程概述.pdf","2.4MB",{time:"09-07 08:29"}), F("第1章 讲义.pptx","8.7MB",{time:"09-14 16:05"}), F("第1章 导学视频.mp4","118MB",{time:"09-14 16:12"}), F("第1章 导学音频.mp3","12.6MB",{time:"09-14 16:13"}) ],{time:"09-07 08:20"}),
-    D("第2章 运算方法与运算器",[ F("2.1 定点运算.pdf","3.1MB",{time:"09-22 22:42"}), F("2.2 浮点运算.pdf","2.8MB",{time:"09-22 22:43"}), F("第2章 讲义.pptx","9.4MB"), F("运算器实验指导书.docx","1.5MB",{skip:true,time:"09-25 09:18"}) ],{time:"09-22 22:40"}),
+    D("第1章 计算机系统概述",[ F("1.1 课程概述.pdf","2.4MB",{result:"reused",time:"09-07 08:29"}), F("第1章 讲义.pptx","8.7MB",{result:"updated",time:"09-14 16:05"}), F("第1章 导学视频.mp4","118MB",{time:"09-14 16:12"}), F("第1章 导学音频.mp3","12.6MB",{time:"09-14 16:13"}) ],{time:"09-07 08:20"}),
+    D("第2章 运算方法与运算器",[ F("2.1 定点运算.pdf","3.1MB",{result:"conflict",time:"09-22 22:42"}), F("2.2 浮点运算.pdf","2.8MB",{time:"09-22 22:43"}), F("第2章 讲义.pptx","9.4MB"), F("运算器实验指导书.docx","1.5MB",{result:"skip_exist",time:"09-25 09:18"}) ],{time:"09-22 22:40"}),
     D("习题与答案",[ F("第1章 课后习题.docx","366KB",{time:"09-26 19:02"}), F("第1章 参考答案.pdf","528KB",{isdown:false,time:"09-26 19:03"}) ],{time:"09-26 19:00"}),
     D("教师课件",[],{special:true}),
   ],
@@ -351,20 +364,17 @@ for(const _cn in MATERIALS){
   })(MATERIALS[_cn], "");
 }
 const HOMEWORK = [
-  { course:"计算机组成原理", title:"第1章 课后习题：计算机系统概述", status:"未交", time:"剩余124小时44分钟",
-    url:"https://mock.chaoxing.com/work/1" },
-  { course:"计算机组成原理", title:"第0章 先导测验", status:"待批阅", time:"提交截止：2026-09-20 23:59",
-    url:"https://mock.chaoxing.com/work/2" },
-  { course:"数据结构与算法", title:"实验一 顺序表与链表", status:"未交", time:"剩余49小时12分钟",
-    url:"https://mock.chaoxing.com/work/3" },
-  { course:"数据结构与算法", title:"第1章 绪论书面作业", status:"待批阅", time:"已过截止时间",
-    url:"https://mock.chaoxing.com/work/4" },
+  { course:"计算机组成原理", title:"第1章 课后习题：计算机系统概述", status:"未交", time:"剩余124小时44分钟" },
+  { course:"计算机组成原理", title:"第0章 先导测验", status:"待批阅", time:"提交截止：2026-09-20 23:59" },
+  { course:"数据结构与算法", title:"实验一 顺序表与链表", status:"未交", time:"剩余49小时12分钟" },
+  { course:"数据结构与算法", title:"第1章 绪论书面作业", status:"待批阅", time:"已过截止时间" },
 ];
 
 /* ================= 状态 ================= */
-const DEFAULT_DIR = "C:\\Users\\DIYAN\\Downloads\\eitech-lms";
-let downloadDir = localStorage.getItem("eit-lms-dl-dir") || DEFAULT_DIR;
-let loggedIn = false;
+const DEFAULT_DIR = "D:\\LMS助手\\downloads";
+let downloadDir=DEFAULT_DIR;
+const saved=new Set();  // 只记录本页演示期间已经完成的文件和目标目录
+
 const CHECKED = new Set();          // 勾选的叶子节点 id（跨课程共享，切课不丢）
 const DISABLED = new Set();         // 不可勾选节点 id
 let queue = [], dlTimer = null;
@@ -376,7 +386,7 @@ function parseSize(t){ const m = /([\d.]+)\s*(GB|MB|KB|B)/i.exec(t||""); if(!m) 
 function fmtSize(n){ if(!n) return ""; let u=["B","KB","MB","GB"],i=0; while(n>=1024&&i<3){n/=1024;i++}
   return (i?(n.toFixed(1)):n)+u[i]; }
 function chip(status){
-  const red=["未交","禁止下载","失败"], amber=["待批阅","下载中","已更新"];
+  const red=["未交","禁止下载","失败","待确认"], amber=["待批阅","下载中","已更新","核对目录"];
   const cls = red.includes(status)?"chip-red":amber.includes(status)?"chip-amber":"chip-gray";
   return `<span class="chip ${cls}">${status}</span>`;
 }
@@ -384,7 +394,18 @@ function toast(msg){
   const el=document.createElement("div"); el.className="toast"; el.textContent=msg;
   $("#toast-box").appendChild(el); setTimeout(()=>el.remove(),2600);
 }
-function materialUrl(c){ return `https://mooc2-ans.chaoxing.com/mooc2-ans/coursedata/stu-datalist?courseid=${c.id}&clazzid=${c.clazz}&cpi=${c.cpi}&ut=s`; }
+function openExample(title,body){
+  const doc=document.implementation.createHTMLDocument(title);
+  doc.documentElement.lang="zh-CN";
+  doc.body.style.cssText="font:16px/1.8 system-ui;color:#241A1D;max-width:680px;margin:8vh auto;padding:24px;white-space:pre-wrap";
+  const heading=doc.createElement("h2");
+  heading.style.color="#92071C";
+  heading.textContent=title;
+  doc.body.append(heading,"本地示例 · 桌面版将在系统浏览器打开相应的超星页面。\n\n"+body);
+  const url=URL.createObjectURL(new Blob([doc.documentElement.outerHTML],{type:"text/html;charset=utf-8"}));
+  window.open(url,"_blank","noopener");
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
 /* 文件类型 → 彩色 SVG 图标（用户提供，见 assets/ 目录）；未提供图标的类型回退扩展名徽章 */
 const FICO={pdf:"ft-pdf",doc:"ft-doc",docx:"ft-doc",ppt:"ft-ppt",pptx:"ft-ppt",
   mp4:"ft-vid",mov:"ft-vid",avi:"ft-vid",mkv:"ft-vid",flv:"ft-vid",
@@ -417,25 +438,25 @@ function startLogin(){
   loginTimers.forEach(clearTimeout); loginTimers=[];
   $("#login-btn").disabled=true; $("#login-btn").textContent="正在登录…（演示）";
   $("#login-banner").className="banner";
-  const states=Array(5).fill(""); renderLoginSteps(states);
-  const durs=[1000,1200,2500,800,900]; let t=0;
+  const states=Array(LOGIN_STEPS.length).fill(""); renderLoginSteps(states);
+  const durs=[300,600,1000,400]; let t=0;
   durs.forEach((d,i)=>{
     loginTimers.push(setTimeout(()=>{ states[i]="running"; renderLoginSteps(states); },t));
     t+=d;
     loginTimers.push(setTimeout(()=>{ states[i]="done"; renderLoginSteps(states); },t));
   });
   loginTimers.push(setTimeout(()=>{
-    loggedIn=true;
     $("#login-btn").disabled=false; $("#login-btn").textContent="重新演示登录";
     const b=$("#login-banner"); b.className="banner ok";
     b.textContent="登录成功：张三（2025xxxx）。会话 Cookie 已缓存（演示数据）。";
     $("#user-name").textContent="张三（2025xxxx）"; $("#avatar").textContent="张";
     $("#user-chip").title="点击重新登录";
-    toast("登录成功，Cookie 已缓存");
+    toast("模拟登录完成，未读取或保存真实凭据");
     setTimeout(()=>showPage("materials"),900);   // 登录完成自动进入主功能
   },t));
 }
 renderLoginSteps([]);
+$("#user-chip").onclick=()=>showPage("login");
 
 /* ================= 资料下载 ================= */
 function courseOf(){ return COURSES[$("#course-sel").selectedIndex]; }
@@ -462,27 +483,30 @@ function updateDirUI(){
 }
 function renderMaterials(){
   const course=courseOf(), roots=MATERIALS[course.name];
-  $("#mat-tree").innerHTML = roots.map(nd=>renderNode(nd)).join("");
+  $("#mat-tree").innerHTML = `<div class="tree-row tree-head">
+    <span class="node-name">文件</span><span class="node-size">大小</span>
+    <span class="node-time">上传时间</span><span class="node-note">说明</span></div>`
+    + roots.map(nd=>renderNode(nd)).join("");
   bindTree(); updateSummary();
 }
 function renderNode(nd){
   const hasKids=nd.children&&nd.children.length>0;
   const dis=isDisabled(nd);
-  const note = nd.special ? "教师课件 · 仅展示（不下载）" : nd.isdown===false ? "教师未开放下载"
-    : nd.skip ? "模拟：本地已存在" : hasKids ? "" : nd.type.toUpperCase();
+  const note = nd.special ? "教师课件 · 仅展示" : nd.isdown===false ? "教师未开放下载"
+    : hasKids ? (nd.loaded ? `${nd.children.length} 项` : "展开加载") : nd.type.toUpperCase();
   const ico = nd.special?"🔒" : nd.type==="afolder"?"📁" : fileIcon(nd.type);
   const state = dis?"" : nodeState(nd);
   const cb = dis ? `<span class="cbx disabled"></span>`
     : `<span class="cbx ${state==="on"?"on":state==="half"?"half":""}" data-id="${nd.id}"></span>`;
-  const caret = nd.children ? `<span class="caret ${nd._open===false?"":"open"}" data-id="${nd.id}">▶</span>`
+  const caret = hasKids && !dis ? `<span class="caret ${nd._open===false?"":"open"}" data-id="${nd.id}">▶</span>`
     : `<span class="caret leaf-lock">▶</span>`;
   let html = `<div class="tree-row ${nd.type==="afolder"?"folder":""}" data-id="${nd.id}">
     ${caret}${cb}<span class="node-ico">${ico}</span>
     <span class="node-name">${nd.name}</span>
     <span class="node-size">${nd.size||""}</span>
     <span class="node-time">${nd.time||""}</span>
-    <span class="node-note ${dis||nd.skip?"warn":""}">${note}</span></div>`;
-  if(nd.children) html += `<ul ${nd._open===false?'style="display:none"':""} data-ul="${nd.id}">`
+    <span class="node-note ${dis?"warn":""}">${note}</span></div>`;
+  if(nd.loaded && hasKids) html += `<ul ${nd._open===false?'style="display:none"':""} data-ul="${nd.id}">`
     + nd.children.map(ch=>renderNode(ch)).join("") + `</ul>`;
   return html;
 }
@@ -492,7 +516,7 @@ function findNode(id){ let hit=null;
 }
 function nodeState(nd){
   if(!nd.children) return CHECKED.has(nd.id)?"on":"off";
-  const st=nd.children.map(nodeState);
+  const st=nd.children.filter(ch=>!isDisabled(ch)).map(nodeState);
   if(st.every(s=>s==="on")) return "on";
   if(st.every(s=>s==="off")) return "off";
   return "half";
@@ -500,14 +524,17 @@ function nodeState(nd){
 function bindTree(){
   document.querySelectorAll("#mat-tree .caret[data-id]").forEach(el=>{
     el.onclick=()=>{
-      const ul=document.querySelector(`ul[data-ul="${el.dataset.id}"]`);
-      const nd=findNode(+el.dataset.id); nd._open = ul.style.display==="none";
-      ul.style.display = nd._open?"":"none"; el.classList.toggle("open",nd._open);
+      const nd=findNode(+el.dataset.id);
+      nd._open=!nd._open;
+      nd.loaded=true;
+      renderMaterials();
     };
   });
-  document.querySelectorAll("#mat-tree .cbx[data-id]").forEach(el=>{
-    el.onclick=()=>{
+  document.querySelectorAll("#mat-tree .tree-row[data-id]").forEach(el=>{
+    el.onclick=event=>{
+      if(event.target.closest(".caret")) return;
       const nd=findNode(+el.dataset.id);
+      if(isDisabled(nd)) return;
       const turnOn=nodeState(nd)!=="on";
       setNode(nd,turnOn); renderMaterials();
     };
@@ -524,11 +551,19 @@ function checkedFiles(){
   return out;
 }
 function updateSummary(){
-  const files=checkedFiles();
-  const total=files.reduce((s,f)=>s+parseSize(f.size),0);
-  $("#mat-sum").innerHTML=`已选 <b>${files.length}</b> 个文件`;
-  $("#mat-size").textContent=files.length?`约 ${fmtSize(total)}（大小为平台展示约数）`:"";
-  $("#dl-start").disabled=!files.length;
+  let count=0,total=0,pending=0;
+  function summarize(nodes){
+    for(const nd of nodes){
+      if(isDisabled(nd) || nodeState(nd)==="off") continue;
+      if(!nd.children){ count++; total+=parseSize(nd.size); }
+      else if(nd.loaded) summarize(nd.children);
+      else pending++;
+    }
+  }
+  summarize(MATERIALS[courseOf().name]);
+  $("#mat-sum").innerHTML=`已选 <b>${count}</b> 个文件`+(pending?` + ${pending} 个待展开目录`:"");
+  $("#mat-size").textContent=total?`已知大小约 ${fmtSize(total)}`:"";
+  $("#dl-start").disabled=!(count||pending);
   $("#sel-all").textContent = allSelected() ? "取消全选" : "全选";
 }
 /* ---- 全选 / 取消全选（仅当前课程，禁用项除外） ---- */
@@ -548,104 +583,134 @@ function selectAll(){
   toast(on ? "已全选当前课程可下载文件" : "已取消全选");
 }
 
-/* ---- 浏览器打开（需求 1：直接跳转，不弹窗） ---- */
 function openCourseInBrowser(){
-  const url=materialUrl(courseOf());
-  window.open(url,"_blank","noopener");
-  toast(`已在系统浏览器打开「${courseOf().name}」资料页`);
+  const course=courseOf();
+  openExample(course.name+" · 资料",MATERIALS[course.name].map(n=>n.name).join("\n"));
 }
 
-/* ---- 自定义下载目录（需求 5：系统目录选择对话框） ---- */
+/* ---- 更改演示目录 ---- */
 function pickDir(){ $("#dir-picker").click(); }
 $("#dir-picker").addEventListener("change",e=>{
   const f=e.target.files[0];
   if(!f) return;
   const rel=f.webkitRelativePath||f.name;
-  const folder=decodeURIComponent(rel.split("/")[0]);
+  const folder=rel.split("/")[0];
   /* 浏览器安全限制拿不到绝对路径：Demo 以默认父目录拼接演示；
      真实桌面版由系统目录对话框直接返回所选绝对路径 */
-  downloadDir="C:\\Users\\DIYAN\\Downloads\\"+folder;
-  localStorage.setItem("eit-lms-dl-dir",downloadDir);
+  downloadDir="D:\\LMS助手\\"+folder;
   updateDirUI(); toast("下载目录已更新："+folder);
   e.target.value="";
 });
 function openDir(){
   /* 正式版：os.makedirs 后 QDesktopServices.openUrl(QUrl.fromLocalFile(dir))；
      Demo 无法调起系统资源管理器，仅提示。 */
-  toast("已在资源管理器中打开下载目录（Demo 无法调起系统资源管理器）");
+  toast("桌面版会在资源管理器中打开下载目录。");
 }
 
 /* ================= 下载管理（模拟队列） ================= */
-const DL_TEXT={queued:["排队中","chip-gray"],running:["下载中","chip-amber"],done:["完成","chip-gray"],
-  updated:["已更新","chip-amber"],
-  skip_exist:["跳过（已存在）","chip-gray"],cancelled:["已取消","chip-gray"],failed:["失败","chip-red"]};
+const DL_TEXT={
+  queued:["排队中","等待前一批任务完成"],
+  scanning:["核对目录","检查所选目录、分页和下载权限"],
+  running:["下载中","正在接收文件"],
+  done:["完成","文件已保存"],
+  reused:["已复用","存在同一平台对象的本地副本，已校验并复制"],
+  updated:["已更新","本地文件未修改，已更新到平台版本"],
+  skip_exist:["跳过（已存在）","本地文件已匹配"],
+  skip_record:["跳过（记录）","下载记录与本地文件一致"],
+  conflict:["待确认","本地文件已修改，已保留。可选择其他下载目录"],
+  cancelled:["已取消","任务已取消"]
+};
+const completed=t=>["done","updated","reused"].includes(t.status);
+const skipped=t=>t.status.startsWith("skip");
+const active=t=>["queued","scanning","running"].includes(t.status);
+function totals(){
+  return [queue.filter(completed).length, queue.filter(skipped).length,
+          queue.filter(t=>["conflict","cancelled"].includes(t.status)).length];
+}
 function startDownload(){
-  const course=courseOf(), files=checkedFiles();
-  if(!files.length) return;
-  const busy=!!dlTimer;   // 有任务进行中：追加排队不打断（对齐 2026-09-28 下载队列决策）
-  queue.push(...files.map(nd=>({node:nd,pct:0,status:"queued",course:course.name})));
+  const busy=!!dlTimer;
+  if(!busy) queue=[];
+  const tasks=checkedFiles().map(node=>({node,key:JSON.stringify([downloadDir,node.id]),pct:0,status:"queued"}))
+    .filter(t=>!queue.some(old=>old.key===t.key && (active(old)||completed(old)||skipped(old))));
+  showPage("downloads");
+  if(!tasks.length){ toast("本轮任务已包含所选文件"); return; }
+  queue.push(...tasks);
   $("#dl-empty").style.display="none";
   $("#dl-cancel").style.display="inline-flex";
-  $("#dl-hint").textContent=busy?"新任务已排队…（当前任务完成后自动开始）":"正在下载…（模拟）";
-  showPage("downloads");
+  if(busy){ renderQueue(); toast("当前任务完成后自动接续"); return; }
+  $("#dl-hint").textContent="正在核对目录和下载权限…";
+  tasks[0].status="scanning";
   renderQueue();
-  if(!busy) tickNext();
-  toast(busy?`已有下载进行中，新任务（${files.length} 个文件）已排队`:`已加入 ${files.length} 个下载任务`);
+  dlTimer=setTimeout(()=>{
+    tasks[0].status="queued";
+    $("#dl-hint").textContent="正在处理所选资料…";
+    tickNext();
+  },450);
 }
 function renderQueue(){
-  const tb=$("#dl-body");
-  tb.innerHTML=queue.map(t=>{
-    const [txt,cls]=DL_TEXT[t.status];
+  $("#dl-body").innerHTML=queue.map(t=>{
+    const [txt,detail]=DL_TEXT[t.status];
     return `<tr><td><div style="display:flex;align-items:center;gap:8px">${fileIcon(t.node.type)}
-      <span>${t.course||courseOf().name}/${NODE_PATH[t.node.id]||t.node.name}</span></div></td>
-      <td class="muted">${t.node.size||"—"}</td><td>${chip(txt)}</td>
-      <td><div class="pbar ${t.status==="done"?"done":""}"><div style="width:${t.pct}%"></div></div></td></tr>`;
+      <span>${NODE_PATH[t.node.id]}</span></div></td>
+      <td class="muted">${t.node.size||"—"}</td><td title="${detail}">${chip(txt)}</td>
+      <td><div class="pbar ${completed(t)?"done":""}"><div style="width:${t.pct}%"></div></div></td></tr>`;
   }).join("");
-  const done=queue.filter(t=>t.status==="done").length;
-  const skip=queue.filter(t=>t.status==="skip_exist").length;
-  const other=queue.filter(t=>["failed","cancelled"].includes(t.status)).length;
+  const [done,skip,other]=totals();
   $("#st-total").textContent=queue.length; $("#st-done").textContent=done;
   $("#st-skip").textContent=skip; $("#st-other").textContent=other;
-  const active=queue.some(t=>["queued","running"].includes(t.status));
-  $("#dl-badge").style.display=active?"":"none";
-  $("#dl-badge").textContent=queue.filter(t=>t.status!=="done"&&t.status!=="skip_exist").length;
+  const remaining=queue.filter(active).length;
+  $("#dl-badge").style.display=remaining?"":"none";
+  $("#dl-badge").textContent=remaining;
 }
 function tickNext(){
   const next=queue.find(t=>t.status==="queued");
   if(!next){ finishQueue(); return; }
-  next.status="running"; renderQueue();
-  if(next.node.skip){ next.status="skip_exist"; next.pct=100; renderQueue(); tickNext(); return; }
-  dlTimer=setInterval(()=>{
-    next.pct=Math.min(100,next.pct+2+Math.random()*4);
-    if(next.pct>=100){ next.pct=100; next.status="done"; clearInterval(dlTimer); dlTimer=null;
-      renderQueue(); tickNext(); }
-    else renderQueue();
-  },60);
+  const result=saved.has(next.key)?"skip_record":next.node.result||"done";
+  function advance(){
+    if((result==="done"||result==="updated") && next.pct<90){
+      next.status="running";
+      next.pct+=10;
+      renderQueue();
+      dlTimer=setTimeout(advance,80);
+      return;
+    }
+    next.status=result;
+    if(completed(next)) next.pct=100;
+    if(completed(next)||skipped(next)) saved.add(next.key);
+    renderQueue();
+    dlTimer=setTimeout(tickNext,80);
+  }
+  advance();
 }
 function finishQueue(){
+  dlTimer=null;
   $("#dl-cancel").style.display="none";
-  const done=queue.filter(t=>t.status==="done").length;
-  const skip=queue.filter(t=>t.status==="skip_exist").length;
-  const other=queue.length-done-skip;
-  $("#dl-hint").textContent=`本轮任务已结束：完成 ${done} · 跳过 ${skip} · 禁止/失败 ${other}（演示，不写磁盘）`;
-  if(queue.length) toast(`下载结束：完成 ${done} · 跳过 ${skip}`);
+  const [done,skip,other]=totals();
+  $("#dl-hint").textContent=`本轮任务已结束，完成 ${done} · 跳过 ${skip} · 需处理或取消 ${other}（演示）`;
   $("#dl-badge").style.display="none";
 }
-function cancelQueue(silent){
-  if(dlTimer){ clearInterval(dlTimer); dlTimer=null; }
-  queue.forEach(t=>{ if(["queued","running"].includes(t.status)) t.status="cancelled"; });
-  if(!silent){ renderQueue(); finishQueue(); }
+function cancelQueue(){
+  clearTimeout(dlTimer);
+  queue.forEach(t=>{ if(active(t)) t.status="cancelled"; });
+  renderQueue(); finishQueue();
 }
 
-/* ================= 作业（需求 2：双击直接跳浏览器） ================= */
+/* ================= 作业 ================= */
 function renderHomework(){
-  $("#hw-body").innerHTML=HOMEWORK.map((hw,i)=>`
-    <tr data-i="${i}" ondblclick="openHwInBrowser(${i})" onclick="selectHw(this)">
-      <td class="muted">${hw.course}</td><td><b>${hw.title}</b></td>
-      <td>${chip(hw.status)}</td><td class="muted">${hw.time}</td></tr>`).join("");
+  const order=["未交","待批阅","已提交"];
+  const statuses=[...new Set([...order,...HOMEWORK.map(hw=>hw.status)])];
+  $("#hw-body").innerHTML=statuses.map(status=>{
+    const items=HOMEWORK.filter(hw=>hw.status===status);
+    if(!items.length) return "";
+    const tint=status==="未交"?"red":status==="待批阅"?"amber":"";
+    return `<tr class="group ${tint}"><th colspan="4">${status} · ${items.length} 项</th></tr>`+
+      items.map(hw=>`<tr ondblclick="openHwInBrowser(${HOMEWORK.indexOf(hw)})" onclick="selectHw(this)">
+        <td class="muted">${hw.course}</td><td><b>${hw.title}</b></td>
+        <td>${chip(hw.status)}</td><td class="muted">${hw.time}</td></tr>`).join("");
+  }).join("");
   const pending=HOMEWORK.filter(h=>h.status==="未交").length;
   const reviewing=HOMEWORK.filter(h=>h.status==="待批阅").length;
-  $("#hw-sum").textContent=`共 ${HOMEWORK.length} 项作业 · 未交 ${pending} · 待批阅 ${reviewing}。提示：双击行在浏览器中打开`;
+  $("#hw-sum").textContent=`共 ${HOMEWORK.length} 项作业 · 未交 ${pending} · 待批阅 ${reviewing}`;
   $("#hw-badge").textContent=pending; $("#hw-badge").style.display=pending?"":"none";
 }
 function selectHw(tr){
@@ -654,8 +719,7 @@ function selectHw(tr){
 }
 function openHwInBrowser(i){
   const hw=HOMEWORK[i];
-  window.open(hw.url,"_blank","noopener");
-  toast(`已在系统浏览器打开作业「${hw.title}」`);
+  openExample(hw.title,[hw.course,hw.status,hw.time].join("\n"));
 }
 
 /* ================= 启动 ================= */

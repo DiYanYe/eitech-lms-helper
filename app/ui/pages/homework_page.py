@@ -23,6 +23,7 @@ class HomeworkPage(QWidget):
         super().__init__(parent)
         self._toast = toast or (lambda s: None)
         self._rows: list = []        # 行映射：item=(course_name, Homework)；分组头=None
+        self._displayed = []
         self._header_rows: list = [] # 跨列分组头行号（重建前先解除 span）
 
         lay = page_shell(
@@ -72,10 +73,6 @@ class HomeworkPage(QWidget):
 
     def set_data(self, data: dict):
         """data: course_name -> list[Homework]；按状态分组渲染，未交组置顶。"""
-        for r in self._header_rows:          # 解除旧 span，避免重建后错位
-            self._table.setSpan(r, 0, 1, 1)
-        self._header_rows = []
-
         groups: dict = {}
         for cn, hws in data.items():
             for hw in hws:
@@ -88,16 +85,28 @@ class HomeworkPage(QWidget):
             flat.append(("header", status, len(items)))
             flat.extend(("item", cn, hw) for cn, hw in items)
 
+        # 详情链接可能在会话中刷新，即使显示文本相同也需更新双击目标。
         self._rows = [None if e[0] == "header" else (e[1], e[2]) for e in flat]
-        self._table.setRowCount(len(flat))
-        for row, e in enumerate(flat):
-            if e[0] == "header":
-                self._make_group_header(row, e[1], e[2])
-            else:
-                self._make_item_row(row, e[1], e[2])
+        display = [(kind, name, hw.title, hw.status, hw.time_text) if kind == "item"
+                   else (kind, name, hw) for kind, name, hw in flat]
+        if display != self._displayed:
+            self._table.setUpdatesEnabled(False)
+            try:
+                for row in self._header_rows:
+                    self._table.setSpan(row, 0, 1, 1)
+                self._header_rows.clear()
+                self._table.setRowCount(len(flat))
+                for row, e in enumerate(flat):
+                    if e[0] == "header":
+                        self._make_group_header(row, e[1], e[2])
+                    elif row >= len(self._displayed) or self._displayed[row] != display[row]:
+                        self._make_item_row(row, e[1], e[2])
+                self._displayed = display
+            finally:
+                self._table.setUpdatesEnabled(True)
 
-        pending = sum(1 for r in self._rows if r and r[1].status == "未交")
-        reviewing = sum(1 for r in self._rows if r and r[1].status == "待批阅")
+        pending = len(groups.get("未交", ()))
+        reviewing = len(groups.get("待批阅", ()))
         self._summary.setText(
             f"共 {len(self._rows) - len(self._header_rows)} 项作业 · 未交 {pending} · 待批阅 {reviewing}。"
             f"提示：双击行在浏览器中打开")

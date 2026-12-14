@@ -51,3 +51,7 @@ TARGET_COURSE_NAME = "计算机组成原理"
 PAGE_SIZE = 30
 PAGES_PARAM = "pages"   # 参数名以 scripts/probe_pagination.py 实测为准
 MAX_PAGES = 50
+
+# 只在当前会话内复用短期授权信息，持久化目录快照只供展示。
+STUDY_TTL = 300
+LISTING_TTL = 90

@@ -23,9 +23,7 @@ from app.core.api import homework as homework_api  # noqa: E402
 from app.core.api import materials as materials_api  # noqa: E402
 from app.core.session import ChaoxingSession, RiskControlError, SessionExpiredError  # noqa: E402
 from app.core.storage import Storage  # noqa: E402
-from app.utils import sanitize_filename, setup_logger  # noqa: E402
 
-log = setup_logger()
 RESULTS = []   # (步骤, 是否通过, 摘要)
 TODOS = []     # 运行中发现的待办/未决点
 
@@ -68,13 +66,6 @@ def write_report(args, dl_report=None, tree=None, homework=None, course=None):
             if nd.node_type == "afolder":
                 sections.append(f"- 目录：{nd.relative_path}（子节点 {len(nd.children)}）")
     if dl_report is not None:
-        if dl_report.header_experiment:
-            sections.append("\n## cldisk 直链请求头实验\n")
-            sections.append("| 文件 | 尝试 | 结果 |")
-            sections.append("| --- | --- | --- |")
-            for rel, label, note, verdict in dl_report.header_experiment:
-                sections.append(f"| {rel} | {label} | {note}（{verdict}） |")
-            sections.append(f"\n**最优策略：{dl_report.best_strategy or '全部失败'}**")
         if dl_report.results:
             sections.append("\n## 下载明细\n")
             for r in dl_report.results:
@@ -103,12 +94,14 @@ def main() -> int:
     ap.add_argument("--no-download", action="store_true", help="只验证链路，不下载")
     ap.add_argument("--max-files", type=int, default=0, help="最多下载 N 个文件，0=全部")
     args = ap.parse_args()
+    RESULTS.clear()
+    TODOS.clear()
 
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
 
-    # ---------- Step1 会话获取（Cookie 缓存优先，失效自动重登） ----------
-    step(1, "会话获取（Cookie 缓存 → 失效则 DrissionPage 登录）")
+    # ---------- Step1 会话获取（无本地缓存时才启动浏览器） ----------
+    step(1, "会话获取（本地缓存优先）")
     try:
         cookies = browser.load_cookies()
         if cookies:
@@ -117,9 +110,9 @@ def main() -> int:
             cookies, _ua = browser.login_interactive()
             browser.save_cookies(cookies)
             record(1, "vc3" in cookies,
-                   f"手动登录成功：导出 {len(cookies)} 项并缓存（vc3={'有' if 'vc3' in cookies else '无'}）")
+                   "手动登录完成")
     except Exception as e:
-        record(1, False, f"会话获取失败：{e}")
+        record(1, False, f"会话获取失败：{type(e).__name__}")
         write_report(args)
         return 1
     if not ("vc3" in cookies):
@@ -127,21 +120,19 @@ def main() -> int:
         return 1
 
     ses = ChaoxingSession(cookies)
-    storage = Storage()
 
-    # ---------- Step2 课程列表（缓存失效时自动重登一次） ----------
+    # ---------- Step2 课程列表（缓存失效则停止） ----------
     step(2, "课程列表（POST courselistdata）")
     course_list = None
     try:
         course_list = courses_api.fetch_course_list(ses)
-    except SessionExpiredError:
-        browser.discard_cookies()
-        record(1, True, "缓存 Cookie 已失效，已重新登录")
+    except Exception as exc:
         ses.close()
-        cookies, _ua = browser.login_interactive()
-        browser.save_cookies(cookies)
-        ses = ChaoxingSession(cookies)
-        course_list = courses_api.fetch_course_list(ses)
+        if isinstance(exc, SessionExpiredError):
+            browser.discard_cookies()
+        record(2, False, f"课程列表已停止（{type(exc).__name__}）")
+        write_report(args)
+        return 2
     target = next((c for c in course_list if args.course in c.name), None)
     detail = f"共 {len(course_list)} 门课；"
     if target:
@@ -153,6 +144,7 @@ def main() -> int:
             print(f"   - {c.name}")
     record(2, target is not None, detail)
     if target is None:
+        ses.close()
         write_report(args)
         return 1
     course = target
@@ -160,13 +152,14 @@ def main() -> int:
     homework = None
     dl_report = downloader.DownloadReport()
     exit_code = 0
+    storage = None
     try:
         # ---------- Step3 学习页 enc ----------
         step(3, "学习页三 enc 提取（stuenc / work-enc；coursedata-enc 在 Step4）")
         ctx = courses_api.open_study_page(ses, target)
         ok3 = bool(ctx.stuenc) and bool(ctx.work_list_url)
         wl = ctx.work_list_url.split("?")[0] + ("?…" if ctx.work_list_url else "")
-        record(3, ok3, f"stuenc={ctx.stuenc[:8]}…（{'有效' if ctx.stuenc else '缺失'}）；"
+        record(3, ok3, f"学习页面授权（{'有效' if ctx.stuenc else '缺失'}）；"
                        f"work_list={wl or '缺失'}")
         if not ctx.stuenc:
             TODOS.append("学习页未提取到 stuenc，需核查 stucoursemiddle 跳转链")
@@ -177,7 +170,8 @@ def main() -> int:
         folders = [n for n in tree.nodes if n.node_type == "afolder"]
         files = [n for n in tree.nodes if n.node_type not in ("afolder", "tch-courseware")]
         print_tree(tree.nodes)
-        record(4, bool(tree.nodes), f"文件夹 {len(folders)} 个 / 文件 {len(files)} 个 / "
+        record(4, bool(tree.nodes) and tree.totals_match and not (tree.todos and folders),
+               f"文件夹 {len(folders)} 个 / 文件 {len(files)} 个 / "
                                     f"coursedata-enc={'有' if tree.coursedata_enc else '无'} / "
                                     f"页面声明总数 {tree.total_declared}")
         TODOS.extend(tree.todos)
@@ -187,14 +181,17 @@ def main() -> int:
             record(5, True, "已跳过（--no-download）")
             record(6, True, "已跳过（--no-download）")
         else:
+            storage = Storage()
             todo_files = files if args.max_files == 0 else files[:args.max_files]
             step(5, f"单课程完整下载（{len(todo_files)} 个文件，顺序 + 随机延迟）")
             referer = materials_api.root_url(target, ctx.stuenc)
+            if not tree.totals_match or (tree.todos and folders):
+                raise ValueError("目录不完整，未执行下载")
             results = downloader.download_course(ses, target, todo_files, storage, referer, dl_report)
             for r in results:
                 size = f"（{r.bytes_written} bytes）" if r.bytes_written else ""
                 print(f"   {r.status:<12} {r.relative_path} {size} {r.detail}")
-            n_done = sum(1 for r in results if r.status == "done")
+            n_done = sum(1 for r in results if r.status in ("done", "reused"))
             n_upd = sum(1 for r in results if r.status == "updated")
             n_skip = sum(1 for r in results if r.status.startswith("skip"))
             n_forb = sum(1 for r in results if r.status == "forbidden")
@@ -203,7 +200,7 @@ def main() -> int:
             # updated = 时间戳校验判定平台较新，已覆盖本地旧文件
             all_accounted = (n_done + n_upd + n_skip + n_forb) == len(todo_files)
             record(5, n_fail == 0 and all_accounted and len(todo_files) > 0,
-                   f"成功 {n_done}（含更新 {n_upd}）/ 跳过 {n_skip} / 禁止 {n_forb} / 失败 {n_fail}")
+                   f"成功 {n_done + n_upd}（含更新 {n_upd}）/ 跳过 {n_skip} / 禁止 {n_forb} / 失败 {n_fail}")
             TODOS.extend([f"下载失败：{r.relative_path}（{r.detail}）"
                           for r in results if r.status == "failed"])
 
@@ -226,14 +223,15 @@ def main() -> int:
         TODOS.append(str(e))
         exit_code = 2
     except Exception as e:  # 未知异常：记录后退出，报告照常生成
-        record(0, False, f"未预期异常：{type(e).__name__}: {e}")
-        TODOS.append(f"未预期异常：{type(e).__name__}: {e}")
+        record(0, False, f"未预期异常：{type(e).__name__}")
+        TODOS.append(f"未预期异常：{type(e).__name__}")
         exit_code = 3
     finally:
         ses.close()
-        storage.close()
+        if storage:
+            storage.close()
         write_report(args, dl_report=dl_report, tree=tree, homework=homework, course=course)
-    return exit_code
+    return exit_code or int(any(not ok for _, ok, _ in RESULTS))
 
 
 if __name__ == "__main__":

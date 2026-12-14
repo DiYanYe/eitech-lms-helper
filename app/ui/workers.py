@@ -5,6 +5,8 @@
 与会话失效在各 worker run() 内捕获转信号，绝不跨线程抛异常。
 红线：worker 只处理调用方显式传入的课程对象（未选课程零请求）。
 """
+import sqlite3
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -13,8 +15,16 @@ from app.core import browser, downloader
 from app.core.api import courses as courses_api
 from app.core.api import homework as homework_api
 from app.core.api import materials as materials_api
-from app.core.session import ChaoxingSession, RiskControlError, SessionExpiredError
+from app.core.session import Cancelled, ChaoxingSession, RiskControlError, SessionExpiredError
 from app.core.storage import Storage
+from app.utils import path_key
+
+
+def wait_on_exit(worker):
+    """仅完全退出时使用。先给网络和磁盘工作留出收尾时间，超时才强制结束。"""
+    if not worker.wait(5000):
+        worker.terminate()
+        worker.wait()
 
 
 class LoginWorker(QThread):
@@ -39,6 +49,12 @@ class LoginWorker(QThread):
         self._stop = True
 
     def run(self):
+        try:
+            self._login()
+        except Exception as exc:
+            self.login_failed.emit(f"登录失败（{type(exc).__name__}），请检查本地数据目录")
+
+    def _login(self):
         self.step_changed.emit(0, "running")
         if self._auto:
             # 自动模式：仅尝试本地缓存，缺缓存不弹浏览器
@@ -65,7 +81,7 @@ class LoginWorker(QThread):
             self.login_failed.emit(str(e))
             return
         except Exception as e:  # DrissionPage 启动失败等环境问题
-            self.login_failed.emit(f"浏览器登录失败：{type(e).__name__}: {e}")
+            self.login_failed.emit(f"浏览器登录失败（{type(e).__name__}）")
             return
         if result is None:  # 用户取消（浏览器已由 finally 关闭）
             self.login_failed.emit("已取消登录")
@@ -80,6 +96,8 @@ class LoginWorker(QThread):
         self._finish(cookies)
 
     def _finish(self, cookies: dict):
+        if self._stop:
+            return
         ses = ChaoxingSession(cookies)   # httpx.Client 线程安全，可跨 worker 复用
         uid = str(cookies.get("_uid", "")).strip()
         self.login_success.emit(ses, f"用户 {uid}" if uid else "已登录")
@@ -105,152 +123,187 @@ class CourseListWorker(QThread):
         except RiskControlError as e:
             self.risk_stopped.emit(str(e))
         except Exception as e:
-            self.failed.emit(f"{type(e).__name__}: {e}")
+            self.failed.emit(type(e).__name__)
 
 
 class HomeworkWorker(QThread):
-    """作业线程：逐课 open_study_page → fetch_homework（顺带产出 stuenc 供下载复用）。"""
-
-    homework_ready = Signal(str, str, str, list)   # (course_key, 课程名, stuenc, [Homework])
-    course_error = Signal(str, str)                # (course_key, 错误摘要)——跳过该课继续
+    homework_ready = Signal(str, str, list)
+    course_error = Signal(str, str)
     session_expired = Signal()
     risk_stopped = Signal(str)
-    finished = Signal()
 
-    def __init__(self, session, course_list: list, parent=None):
+    def __init__(self, session, course_list, parent=None):
         super().__init__(parent)
         self._session = session
         self._courses = list(course_list)
-        self._stop = False
+        self._removed = set()
 
     def request_stop(self):
-        self._stop = True
+        self.requestInterruption()
+
+    def remove_courses(self, keys):
+        self._removed.update(keys)
 
     def run(self):
-        try:
-            for course in self._courses:
-                if self._stop:
-                    break
-                key = courses_api.course_key(course)
-                try:
+        for course in self._courses:
+            key = courses_api.course_key(course)
+            if self.isInterruptionRequested() or self._session.stopped:
+                break
+            try:
+                with self._session.cancellable(lambda: self.isInterruptionRequested() or key in self._removed):
                     ctx = courses_api.open_study_page(self._session, course)
                     items = homework_api.fetch_homework(self._session, ctx.work_list_url)
-                except SessionExpiredError:
-                    raise
-                except RiskControlError:
-                    raise
-                except Exception as e:
-                    self.course_error.emit(key, f"{type(e).__name__}: {e}")
-                    continue
-                self.homework_ready.emit(key, course.name, ctx.stuenc, items)
-        except SessionExpiredError:
-            self.session_expired.emit()
-        except RiskControlError as e:
-            self.risk_stopped.emit(str(e))
-        finally:
-            self.finished.emit()
+                    self.homework_ready.emit(key, course.name, items)
+            except Cancelled:
+                continue
+            except SessionExpiredError:
+                self.session_expired.emit()
+                break
+            except RiskControlError as exc:
+                self.risk_stopped.emit(str(exc))
+                break
+            except Exception as exc:
+                self.course_error.emit(key, type(exc).__name__)
 
 
 class TreeWorker(QThread):
-    """资料树线程：picker 选中课程后按需拉取整棵资料树（懒加载，一课一线程）。"""
-
-    tree_ready = Signal(str, str, list, list)   # (course_key, stuenc, roots, todos)
-    failed = Signal(str, str)             # (course_key, 错误摘要)
+    layer_ready = Signal(object, float, bool, str)
     session_expired = Signal()
     risk_stopped = Signal(str)
 
-    def __init__(self, session, course, parent=None):
+    def __init__(self, session, course, entry, parent=None):
         super().__init__(parent)
         self._session = session
         self._course = course
-        self._stop = False
+        self.entry = entry
+        self.key = courses_api.course_key(course)
+        self._folder = entry.node
+        self._path = entry.path
+        self._show_cache = not entry.loaded
 
     def request_stop(self):
-        self._stop = True
+        self.requestInterruption()
 
     def run(self):
-        key = courses_api.course_key(self._course)
+        db = None
         try:
-            ctx = courses_api.open_study_page(self._session, self._course)
-            if self._stop:            # 退出中：不再发起后续资料树抓取
-                return
-            tree = materials_api.fetch_tree(self._session, self._course, ctx.stuenc)
-            self.tree_ready.emit(key, ctx.stuenc, tree.roots, tree.todos)
+            with self._session.cancellable(self.isInterruptionRequested):
+                try:
+                    db = Storage()
+                    catalog = materials_api.Catalog(self._session, self._course, db)
+                    if self._show_cache:
+                        hit = catalog.snapshot(self._folder)
+                        if hit:
+                            self.layer_ready.emit(hit[1], hit[0], True, "")
+                except (OSError, sqlite3.Error, TypeError, ValueError, KeyError):
+                    # 缓存损坏不应阻止在线浏览。
+                    catalog = materials_api.Catalog(self._session, self._course, None)
+                nodes = catalog.read_path(self._path)
+                self.layer_ready.emit(nodes, time.time(), False, "")
+        except Cancelled:
+            self.layer_ready.emit([], 0, False, "目录加载已停止")
         except SessionExpiredError:
             self.session_expired.emit()
-        except RiskControlError as e:
-            self.risk_stopped.emit(str(e))
-        except Exception as e:
-            self.failed.emit(key, f"{type(e).__name__}: {e}")
+        except RiskControlError as exc:
+            self.risk_stopped.emit(str(exc))
+            self.layer_ready.emit([], 0, False, "触发风控，已停止")
+        except Exception as exc:
+            message = str(exc) if type(exc) is ValueError else f"目录读取失败（{type(exc).__name__}）"
+            self.layer_ready.emit([], 0, False, message)
+        finally:
+            if db:
+                db.close()
 
 
 class DownloadWorker(QThread):
-    """下载线程：真实下载器顺序落盘，核心回调转发为信号。"""
-
-    task_started = Signal(int)               # row（首个进度块到达时触发）
-    task_progress = Signal(int, int)         # (row, percent)；percent<0 表示大小未知（忙碌）
-    task_finished = Signal(int, str, str)    # (row, status, detail)
-    all_finished = Signal(int, int, int)     # done, skipped, other
+    """在同一个线程内解析选择、查索引和写盘，排队时不占数据库连接。"""
+    planned = Signal(list)
+    discovery = Signal(str)
+    task_started = Signal(int)
+    task_progress = Signal(int, int)
+    task_finished = Signal(int, str, str)
+    all_finished = Signal(int, int, int)
     session_expired = Signal()
     risk_stopped = Signal(str)
 
-    def __init__(self, session, course, files: list, stuenc: str, root, parent=None):
+    def __init__(self, session, course, selection, root, parent=None):
         super().__init__(parent)
         self._session = session
         self._course = course
-        self._files = list(files)
-        self._stuenc = stuenc
+        self._selection = selection
         self._root = Path(root)
-        self._stop = False
+        self.key = courses_api.course_key(course)
+        self.request_key = (self.key, path_key(root), selection.default,
+                            frozenset(selection.rules.items()))
+        self.previous = set()
+        self.completed = set()
 
     def request_stop(self):
-        self._stop = True
+        self.requestInterruption()
+
+    def _file_key(self, node):
+        return (self.request_key[:2], node.data_id, node.relative_path, node.object_id, node.remote_mtime)
 
     def run(self):
-        storage = Storage()   # sqlite 连接必须在使用线程内创建（check_same_thread 默认限制）
-        report = downloader.DownloadReport()
-        row_of = {nd.relative_path: i for i, nd in enumerate(self._files)}
-        referer = materials_api.root_url(self._course, self._stuenc)
-        stats = {"done": 0, "skip": 0, "other": 0}
-        finished_rows = set()
-        started_rows = set()
+        db = None
+        rows = {}
+        finished, started = set(), set()
+        counts = [0, 0, 0]
+        final_status, reason = "cancelled", "已中止"
 
         def on_result(node, result):
-            row = row_of.get(node.relative_path)
-            if row is None:
-                return
-            finished_rows.add(row)
-            if result.status in ("done", "updated"):
-                stats["done"] += 1
+            row = rows[id(node)]
+            finished.add(row)
+            if result.status in ("done", "updated", "reused"):
+                counts[0] += 1
+                self.completed.add(self._file_key(node))
             elif result.status.startswith("skip"):
-                stats["skip"] += 1
+                counts[1] += 1
+                self.completed.add(self._file_key(node))
             else:
-                stats["other"] += 1
+                counts[2] += 1
             self.task_finished.emit(row, result.status, result.detail)
 
-        def on_progress(node, written, total):
-            row = row_of.get(node.relative_path)
-            if row is None:
-                return
-            if row not in started_rows:
-                started_rows.add(row)
-                self.task_started.emit(row)   # 首个数据块到达 → “下载中”
-            self.task_progress.emit(
-                row, int(written * 100 / total) if total > 0 else -1)
+        def progress(node, written, total):
+            row = rows[id(node)]
+            if row not in started:
+                started.add(row)
+                self.task_started.emit(row)
+            self.task_progress.emit(row, int(written * 100 / total) if total else -1)
+
+        def report_scan(folders, count):
+            self.discovery.emit(f"正在核对第 {folders} 个目录，已找到 {count} 个文件…")
 
         try:
-            downloader.download_course(
-                self._session, self._course, self._files, storage, referer, report,
-                root=self._root, on_result=on_result, on_progress=on_progress,
-                should_stop=lambda: self._stop)
+            with self._session.cancellable(self.isInterruptionRequested):
+                db = Storage()
+                catalog = materials_api.Catalog(self._session, self._course, db)
+                nodes = catalog.collect(self._selection, report_scan)
+                files = [n for n in nodes if self._file_key(n) not in self.previous]
+                if not files:
+                    final_status = "skip_empty"
+                    reason = "本轮已处理" if nodes else "所选目录没有可下载的文件"
+                    return
+                rows = {id(n): i for i, n in enumerate(files)}
+                self.planned.emit(files)
+                downloader.download_course(
+                    self._session, self._course, files, db, catalog.base, downloader.DownloadReport(),
+                    root=self._root, on_result=on_result, on_progress=progress,
+                    should_stop=self.isInterruptionRequested)
+        except Cancelled:
+            reason = "已取消"
         except SessionExpiredError:
             self.session_expired.emit()
-        except RiskControlError as e:
-            self.risk_stopped.emit(str(e))
+        except RiskControlError as exc:
+            self.risk_stopped.emit(str(exc))
+        except Exception as exc:
+            final_status = "failed"
+            reason = str(exc) if type(exc) is ValueError else f"任务失败（{type(exc).__name__}）"
         finally:
-            # 兜底：会话失效/风控中止时仍有行未产出结果，保证统计一致
-            for row in range(len(self._files)):
-                if row not in finished_rows:
-                    self.task_finished.emit(row, "cancelled", "已中止（会话失效或风控停止）")
-            storage.close()
-            self.all_finished.emit(stats["done"], stats["skip"], stats["other"])
+            for row in range(max(1, len(rows))):
+                if row not in finished:
+                    self.task_finished.emit(row, final_status, reason)
+                    counts[1 if final_status.startswith("skip") else 2] += 1
+            if db is not None:
+                db.close()
+            self.all_finished.emit(*counts)

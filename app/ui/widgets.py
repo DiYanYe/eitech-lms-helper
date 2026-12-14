@@ -138,7 +138,7 @@ class ToastHost(QWidget):
         lb.show()
         self._labels.append(lb)
         self._reposition()
-        QTimer.singleShot(2600, lambda: self._drop(lb))
+        QTimer.singleShot(2600, lb, lambda: self._drop(lb))
 
     def _drop(self, lb: QLabel):
         if lb in self._labels:

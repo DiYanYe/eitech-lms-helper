@@ -103,7 +103,7 @@ QFrame#DirBox { background: #FFFFFF; border: 1px solid rgba(170,169,161,107); bo
 QLabel#DirPath { color: #241A1D; font-family: 'Consolas'; font-size: 12px; }
 
 /* ---------- 列表 / 表格 ---------- */
-QTreeWidget, QTableWidget {
+QTreeView, QTableView {
     background: #FFFFFF; border: 1px solid rgba(170,169,161,107); border-radius: 14px;
     font-size: 13.5px; color: #241A1D;
 }
@@ -114,15 +114,15 @@ QHeaderView::section {
 }
 /* 左右上角圆化由 widgets.RoundedHeader 在 paintSection 裁剪实现
    （QSS 的 ::section:first/:last 圆角在 Qt 6 下不生效） */
-QTreeWidget::item { padding: 5px 2px; }
+QTreeView::item { padding: 5px 2px; }
 /* 资料树：数据三列（大小/上传时间/说明）左右各 10px 留白——条目水平内边距 2→12px
    撑宽 ResizeToContents 尺寸提示；该三列条目居中对齐（materials_page），与居中表头同轴 */
-QTreeWidget#MatTree::item { padding: 5px 12px; }
-QTreeWidget::item:hover { background: rgba(146,7,28,10); }
-QTreeWidget::item:selected { background: transparent; color: #241A1D; }
-QTableWidget::item { padding: 8px 6px; border-bottom: 1px solid rgba(170,169,161,51); }
-QTableWidget::item:hover { background: rgba(146,7,28,10); }
-QTableWidget::item:selected { background: rgba(253,184,55,46); color: #241A1D; }
+QTreeView#MatTree::item { padding: 5px 12px; }
+QTreeView::item:hover { background: rgba(146,7,28,10); }
+QTreeView::item:selected { background: transparent; color: #241A1D; }
+QTableView::item { padding: 8px 6px; border-bottom: 1px solid rgba(170,169,161,51); }
+QTableView::item:hover { background: rgba(146,7,28,10); }
+QTableView::item:selected { background: rgba(253,184,55,46); color: #241A1D; }
 
 QProgressBar#PBar, QProgressBar#PBarDone {
     background: rgba(170,169,161,41); border: none;
@@ -145,15 +145,17 @@ QListWidget#CourseList {
 }
 QListWidget#CourseList::item { padding: 7px 8px; border-radius: 8px; margin: 1px 2px; }
 QListWidget#CourseList::item:hover { background: rgba(146,7,28,10); }
-QListWidget#CourseList::indicator {
+QTreeView#MatTree::indicator, QListWidget#CourseList::indicator {
     width: 17px; height: 17px; border: 1.5px solid #B5AEA5; border-radius: 5px;
     background: #FFFFFF; margin-right: 4px;
 }
-QListWidget#CourseList::indicator:hover { border-color: #92071C; }
-QListWidget#CourseList::indicator:checked {
+QTreeView#MatTree::indicator:hover, QListWidget#CourseList::indicator:hover { border-color: #92071C; }
+QTreeView#MatTree::indicator:checked, QListWidget#CourseList::indicator:checked {
     background: #92071C; border-color: #92071C;
     image: url("%%CHECK%%");
 }
+
+QTreeView#MatTree::indicator:indeterminate { background: #FDB837; border-color: #B67A13; }
 
 /* ---------- 复选框（对话框等处的通用样式） ---------- */
 QCheckBox::indicator {
@@ -186,24 +188,29 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: t
 APP_QSS = _APP_QSS.replace("%%CHECK%%", _CHECK_SVG)
 
 
+_STATUS = {
+    "queued":     ("排队中", "#6E6A62"),
+    "scanning":   ("核对目录", "#7A5200"),
+    "reused":     ("已复用", "#6E6A62"),
+    "skip_empty": ("跳过（无新增）", "#6E6A62"),
+    "conflict":   ("待确认", "#92071C"),
+    "running":    ("下载中", "#7A5200"),
+    "done":       ("完成", "#6E6A62"),
+    "updated":    ("已更新", "#7A5200"),
+    "skip_record":("跳过（记录）", "#6E6A62"),
+    "skip_exist": ("跳过（已存在）", "#6E6A62"),
+    "forbidden":  ("禁止下载", "#92071C"),
+    "failed":     ("失败", "#92071C"),
+    "cancelled":  ("已取消", "#6E6A62"),
+    # 作业状态
+    "未交":       ("未交", "#92071C"),
+    "待批阅":     ("待批阅", "#7A5200"),
+    "已提交":     ("已提交", "#6E6A62"),
+}
+
+
 def status_label(status: str) -> tuple:
-    """状态 → (展示文本, 颜色)。三色语义：红=需行动，琥珀=进行中，灰=无需动作。"""
-    mapping = {
-        "queued":     ("排队中", "#6E6A62"),
-        "running":    ("下载中", "#7A5200"),
-        "done":       ("完成", "#6E6A62"),
-        "updated":    ("已更新", "#7A5200"),
-        "skip_record":("跳过（记录）", "#6E6A62"),
-        "skip_exist": ("跳过（已存在）", "#6E6A62"),
-        "forbidden":  ("禁止下载", "#92071C"),
-        "failed":     ("失败", "#92071C"),
-        "cancelled":  ("已取消", "#6E6A62"),
-        # 作业状态
-        "未交":       ("未交", "#92071C"),
-        "待批阅":     ("待批阅", "#7A5200"),
-        "已提交":     ("已提交", "#6E6A62"),
-    }
-    return mapping.get(status, (status, "#6E6A62"))
+    return _STATUS.get(status, (status, "#6E6A62"))
 
 
 def fmt_bytes(n) -> str:

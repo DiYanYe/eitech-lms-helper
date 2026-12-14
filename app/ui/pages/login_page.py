@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from app.ui.workers import LoginWorker
+from app.ui.workers import LoginWorker, wait_on_exit
 
 _MUTED = QColor("#8A8378")
 _INK = QColor("#241A1D")
@@ -87,6 +87,9 @@ class LoginPage(QWidget):
     def _begin(self, auto: bool):
         if self._worker and self._worker.isRunning():
             return
+        if self._worker:
+            self._worker.wait()
+            self._worker.deleteLater()
         self._auto = auto
         self._btn.setEnabled(False)
         self._btn.setText("正在自动登录…" if auto else "正在登录…")
@@ -145,4 +148,4 @@ class LoginPage(QWidget):
         """窗口关闭时停止登录线程（should_stop 会让浏览器尽快退出）。"""
         if self._worker and self._worker.isRunning():
             self._worker.request_stop()
-            self._worker.wait(3000)
+            wait_on_exit(self._worker)

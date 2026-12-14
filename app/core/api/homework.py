@@ -27,6 +27,7 @@ def fetch_homework(ses: ChaoxingSession, work_list_url: str) -> list:
         return []
     resp = ses.get(work_list_url,
                    headers={"Referer": "https://mooc2-ans.chaoxing.com/"})
+    resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "lxml")
     items: list = []
     for li in soup.select("li[data]"):
