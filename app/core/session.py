@@ -3,7 +3,9 @@ import hashlib
 import random
 import threading
 import time
-from contextlib import contextmanager
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
@@ -24,7 +26,11 @@ class Cancelled(Exception):
     """仅中止当前工作，或响应其他线程发起的全局停止。"""
 
 
-_EXPIRE_MARKERS = ("passport2.chaoxing.com", "统一身份认证")
+@dataclass
+class _Resource:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    loaded: float | None = None
+    value: object = None
 
 
 class ChaoxingSession:
@@ -42,12 +48,9 @@ class ChaoxingSession:
             timeout=config.HTTP_TIMEOUT, follow_redirects=False)
         self._gate = threading.Condition()
         self._waiting = []
-        self._busy = False
         self._stopped = threading.Event()
         self._local = threading.local()
-        self._cache_lock = threading.Lock()
-        self._locks = {}
-        self._cache = {}
+        self._cache = defaultdict(_Resource)
 
     @property
     def stopped(self):
@@ -73,22 +76,10 @@ class ChaoxingSession:
 
     def _wait(self, seconds):
         end = time.monotonic() + seconds
-        while True:
+        while (left := end - time.monotonic()) > 0:
             self.check()
-            left = end - time.monotonic()
-            if left <= 0:
-                return
-            self._stopped.wait(min(0.1, left))
-
-    @contextmanager
-    def _acquire(self, lock):
-        while not lock.acquire(timeout=0.1):
-            self.check()
-        try:
-            self.check()
-            yield
-        finally:
-            lock.release()
+            self._stopped.wait(min(.1, left))
+        self.check()
 
     @contextmanager
     def _turn(self):
@@ -96,44 +87,39 @@ class ChaoxingSession:
         ticket = object()
         with self._gate:
             self._waiting.append(ticket)
-            try:
-                while self._busy or self._waiting[0] is not ticket:
+        try:
+            with self._gate:
+                while self._waiting[0] is not ticket:
                     self.check()
                     self._gate.wait(.1)
-                self._busy = True
-            finally:
-                self._waiting.remove(ticket)
-                self._gate.notify_all()
-        try:
             self._wait(random.uniform(*config.REQUEST_DELAY))
             yield
         finally:
             with self._gate:
-                self._busy = False
+                self._waiting.remove(ticket)
                 self._gate.notify_all()
 
     def invalidate(self, course_key):
-        with self._cache_lock:
-            for key in list(self._locks):
+        with self._gate:
+            for key in list(self._cache):
                 if key[0] == course_key:
-                    self._cache.pop(key, None)
-                    self._locks.pop(key)
+                    del self._cache[key]
 
     def shared(self, key, ttl, load):
-        """合并同一课程资源的在途请求。失效后，旧请求不能回填新缓存。"""
-        with self._cache_lock:
-            lock = self._locks.setdefault(key, threading.Lock())
-        with self._acquire(lock):
-            with self._cache_lock:
-                hit = self._cache.get(key)
-            if hit and time.monotonic() - hit[0] < ttl:
-                return hit[1]
-            value = load()
+        """同一资源共用一把锁。刷新移除整个缓存项，在途请求只能写入旧对象。"""
+        with self._gate:
+            item = self._cache[key]
+        while not item.lock.acquire(timeout=.1):
             self.check()
-            with self._cache_lock:
-                if self._locks.get(key) is lock:
-                    self._cache[key] = (time.monotonic(), value)
-            return value
+        try:
+            self.check()
+            if item.loaded is None or time.monotonic() - item.loaded >= ttl:
+                value = load()
+                self.check()
+                item.value, item.loaded = value, time.monotonic()
+            return item.value
+        finally:
+            item.lock.release()
 
     def _check_response(self, resp):
         if resp.status_code in (403, 412, 429):
@@ -142,16 +128,15 @@ class ChaoxingSession:
         location = resp.headers.get("location", "").lower()
         expired = any(s in location for s in ("passport2.chaoxing.com", "authserver", "/login"))
         if "text/html" in resp.headers.get("content-type", "").lower():
-            if not resp.is_stream_consumed:
-                resp.read()
-            expired |= any(s in resp.text[:20000] for s in _EXPIRE_MARKERS)
+            resp.read()
+            expired |= any(s in resp.text[:20000] for s in ("passport2.chaoxing.com", "统一身份认证"))
         if expired:
             self.stop()
             raise SessionExpiredError("登录已失效")
 
     def request(self, method: str, url: str, **kw) -> httpx.Response:
         follow = kw.pop("follow_redirects", False)
-        for hop in range(10):
+        for _ in range(10):
             for attempt in range(3):
                 try:
                     with self._turn():
@@ -173,31 +158,24 @@ class ChaoxingSession:
                 raise ValueError("学习页面跳转地址无效")
         raise ValueError("学习页面跳转过多")
 
-    def get(self, url: str, **kw) -> httpx.Response:
+    def get(self, url, **kw):
         return self.request("GET", url, **kw)
 
-    def head(self, url: str, **kw) -> httpx.Response:
+    def head(self, url, **kw):
         return self.request("HEAD", url, **kw)
 
-    def post(self, url: str, **kw) -> httpx.Response:
+    def post(self, url, **kw):
         return self.request("POST", url, **kw)
 
     @contextmanager
     def stream(self, url, **kw):
         # 只让请求的发起和响应头检查占用调度锁，长文件写盘期间仍能浏览目录。
-        with self._turn():
-            req = self.client.build_request("GET", url, **kw)
-            resp = self.client.send(req, stream=True)
-            try:
+        with ExitStack() as stack:
+            with self._turn():
+                resp = stack.enter_context(self.client.stream("GET", url, **kw))
                 self._check_response(resp)
                 self.check()
-            except BaseException:
-                resp.close()
-                raise
-        try:
             yield resp
-        finally:
-            resp.close()
 
     def close(self):
         self.stop()

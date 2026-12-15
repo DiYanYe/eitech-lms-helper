@@ -1,77 +1,42 @@
-# -*- coding: utf-8 -*-
-"""Windows DPAPI 加密封箱（CurrentUser 作用域）。
-
-零第三方依赖：ctypes 直调 crypt32 的 CryptProtectData / CryptUnprotectData。
-- 加密绑定当前 Windows 用户 + 机器：数据拷贝到其他机器/用户无法解密（预期行为）
-- 典型用途：Cookie 缓存落盘加密（见 browser.save_cookies / load_cookies）
-- 注意：blob 内的描述串（"eitech-lms-cookies"）不含敏感信息
-"""
-import ctypes
-from ctypes import wintypes
-
-_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+"""Windows DPAPI CurrentUser。输出缓冲区由系统分配，调用者负责释放。"""
+import ctypes as ct
+from ctypes.wintypes import BOOL, DWORD, LPCWSTR
 
 
 class SecretBoxError(Exception):
     """DPAPI 加解密失败。"""
 
 
-class _CRYPT_INTEGER_BLOB(ctypes.Structure):
-    """winbase.h 的 DATA_BLOB：DWORD cbData; BYTE *pbData;"""
-    _fields_ = [("cbData", wintypes.DWORD),
-                ("pbData", ctypes.POINTER(ctypes.c_byte))]
+class _Blob(ct.Structure):
+    _fields_ = [("size", DWORD), ("data", ct.c_void_p)]
 
 
-def _blob(data: bytes) -> _CRYPT_INTEGER_BLOB:
-    buf = ctypes.create_string_buffer(data, len(data))
-    return _CRYPT_INTEGER_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+_protect = ct.windll.crypt32.CryptProtectData
+_unprotect = ct.windll.crypt32.CryptUnprotectData
+for func, description in ((_protect, LPCWSTR), (_unprotect, ct.POINTER(LPCWSTR))):
+    func.argtypes = [ct.POINTER(_Blob), description, ct.c_void_p, ct.c_void_p, ct.c_void_p, DWORD, ct.POINTER(_Blob)]
+    func.restype = BOOL
+_free = ct.windll.kernel32.LocalFree
+_free.argtypes = [ct.c_void_p]
+_free.restype = ct.c_void_p
 
 
-def _out_blob() -> _CRYPT_INTEGER_BLOB:
-    return _CRYPT_INTEGER_BLOB()
-
-
-def _take(out_blob: _CRYPT_INTEGER_BLOB) -> bytes:
-    """取出输出 blob 内容并释放系统分配的内存。"""
+def _crypt(func, data, description=None):
+    if not isinstance(data, bytes):
+        raise TypeError("DPAPI 需要 bytes")
+    buf = ct.create_string_buffer(data)
+    src, dst = _Blob(len(data), ct.addressof(buf)), _Blob()
+    if not func(ct.byref(src), description, None, None, None, 1, ct.byref(dst)):  # CRYPTPROTECT_UI_FORBIDDEN
+        raise SecretBoxError(f"{func.__name__} 失败（GetLastError={ct.GetLastError()}）")
     try:
-        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        return ct.string_at(dst.data, dst.size)
     finally:
-        if out_blob.pbData:
-            ctypes.windll.kernel32.LocalFree(out_blob.pbData)
-
-
-_protect = ctypes.windll.crypt32.CryptProtectData
-_protect.argtypes = [ctypes.POINTER(_CRYPT_INTEGER_BLOB), wintypes.LPCWSTR,
-                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                     wintypes.DWORD, ctypes.POINTER(_CRYPT_INTEGER_BLOB)]
-_protect.restype = wintypes.BOOL
-
-_unprotect = ctypes.windll.crypt32.CryptUnprotectData
-_unprotect.argtypes = [ctypes.POINTER(_CRYPT_INTEGER_BLOB), ctypes.POINTER(wintypes.LPCWSTR),
-                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                       wintypes.DWORD, ctypes.POINTER(_CRYPT_INTEGER_BLOB)]
-_unprotect.restype = wintypes.BOOL
+        _free(dst.data)
 
 
 def dpapi_encrypt(data: bytes) -> bytes:
-    """DPAPI 加密（CurrentUser 作用域）。输入输出均为原始字节。"""
-    if not isinstance(data, bytes):
-        raise TypeError("dpapi_encrypt 需要 bytes")
-    in_blob = _blob(data)
-    out_blob = _out_blob()
-    if not _protect(ctypes.byref(in_blob), "eitech-lms-cookies",
-                    None, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)):
-        raise SecretBoxError(f"CryptProtectData 失败（GetLastError={ctypes.GetLastError()}）")
-    return _take(out_blob)
+    return _crypt(_protect, data, "eitech-lms-cookies")
 
 
 def dpapi_decrypt(blob: bytes) -> bytes:
-    """DPAPI 解密。损坏 / 跨机器 / 跨用户时抛 SecretBoxError。"""
-    if not isinstance(blob, bytes):
-        raise TypeError("dpapi_decrypt 需要 bytes")
-    in_blob = _blob(blob)
-    out_blob = _out_blob()
-    if not _unprotect(ctypes.byref(in_blob), None,
-                      None, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob)):
-        raise SecretBoxError(f"CryptUnprotectData 失败（GetLastError={ctypes.GetLastError()}）")
-    return _take(out_blob)
+    return _crypt(_unprotect, blob)

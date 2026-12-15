@@ -14,16 +14,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
-
+from app.ui.main import application
 from app.core.api.courses import Course, open_study_page
 from app.core.api.materials import Catalog, MaterialNode, fetch_tree
 from app.core.session import ChaoxingSession
 from app.core.storage import Storage
 from app.ui.pages.materials_page import MaterialsPage
 from app.ui.pages.download_page import DownloadPage, _tasks
-from app.ui.theme import APP_QSS
 
 
 def node(i, folder=False):
@@ -82,10 +79,7 @@ def compare_loading(app, page, store, course, key):
 
 
 def main():
-    app = QApplication(["benchmark"])
-    app.setStyle("Fusion")
-    app.setStyleSheet(APP_QSS)
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    app = application()
     with patch("app.ui.pages.materials_page.QSettings") as settings:
         settings.return_value.value.side_effect = lambda k, v: v
         page = MaterialsPage()

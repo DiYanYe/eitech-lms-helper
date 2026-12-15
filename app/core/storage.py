@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """下载索引与资料快照。保留 v1 下载表供只读迁移，不把会话凭据写入快照。"""
 import json
 import sqlite3
@@ -11,12 +10,8 @@ from app.utils import path_key
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS downloads (
-    course_id     TEXT NOT NULL,
-    relative_path TEXT NOT NULL,
-    local_path    TEXT NOT NULL,
-    bytes_total   INTEGER,
-    status        TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
+    course_id TEXT NOT NULL, relative_path TEXT NOT NULL, local_path TEXT NOT NULL,
+    bytes_total INTEGER, status TEXT NOT NULL, updated_at TEXT NOT NULL, remote_mtime INTEGER,
     PRIMARY KEY (course_id, relative_path)
 );
 CREATE TABLE IF NOT EXISTS file_index (
@@ -34,12 +29,6 @@ CREATE TABLE IF NOT EXISTS listings (
     PRIMARY KEY (account, course_key, folder)
 );
 """
-
-# 轻量迁移：老库缺列时补齐（不重建表、不清数据）
-# remote_mtime = 平台文件上传时间（Unix 秒），下载/更新时写入基线，供时间戳校验比对
-_MIGRATIONS = {
-    "remote_mtime": "ALTER TABLE downloads ADD COLUMN remote_mtime INTEGER",
-}
 
 
 class Storage:
@@ -62,9 +51,8 @@ class Storage:
         with self.conn:
             self.conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
             cols = {row[1] for row in self.conn.execute("PRAGMA table_info(downloads)")}
-            for col, sql in _MIGRATIONS.items():
-                if col not in cols:
-                    self.conn.execute(sql)
+            if "remote_mtime" not in cols:
+                self.conn.execute("ALTER TABLE downloads ADD COLUMN remote_mtime INTEGER")
             self.conn.execute("PRAGMA user_version=2")
 
     def cached_layer(self, account, key, folder):
@@ -127,30 +115,14 @@ class Storage:
             (course_id, relative_path),
         ).fetchone()
 
-    def mark_done(self, course_id: str, relative_path: str, local_path, bytes_total: int,
-                  remote_mtime: int = None):
-        """记录一次成功下载/更新；remote_mtime 为平台文件上传时间（Unix 秒，未知传 None）。"""
-        self.conn.execute(
-            "INSERT OR REPLACE INTO downloads "
-            "(course_id, relative_path, local_path, bytes_total, status, updated_at, remote_mtime) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (course_id, relative_path, str(local_path), bytes_total, "done",
-             datetime.now().isoformat(timespec="seconds"), remote_mtime),
-        )
-        self.conn.commit()
-
-    def update_baseline(self, course_id: str, relative_path: str, remote_mtime: int):
-        """仅回填平台时间基线（不改动文件与其余记录字段）；记录不存在时不动作。"""
-        self.conn.execute(
-            "UPDATE downloads SET remote_mtime=? WHERE course_id=? AND relative_path=?",
-            (remote_mtime, course_id, relative_path),
-        )
-        self.conn.commit()
-
-    def clear_course(self, course_id: str):
-        """清空某课程下载记录（重测用，不删文件）。"""
-        self.conn.execute("DELETE FROM downloads WHERE course_id=?", (course_id,))
-        self.conn.commit()
+    def mark_done(self, course_id, relative_path, local_path, bytes_total, remote_mtime=None):
+        """写入旧格式记录，供迁移验证。"""
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO downloads (course_id,relative_path,local_path,bytes_total,"
+                "status,updated_at,remote_mtime) VALUES (?,?,?,?,'done',?,?)",
+                (course_id, relative_path, str(local_path), bytes_total,
+                 datetime.now().isoformat(timespec="seconds"), remote_mtime))
 
     def close(self):
         self.conn.close()

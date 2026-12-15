@@ -3,7 +3,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, Qt
 
-from app.core.api.materials import FOLDER_TYPE, Selection, selectable
+from app.core.api.materials import FOLDER_TYPE, Selection, can_expand, selectable
 from app.ui.icons import file_icon
 from app.utils import parse_size_text
 
@@ -37,17 +37,13 @@ class Entry:
                  "loaded", "fetched", "loading", "error", "total")
 
     def __init__(self, node=None, parent=None, row=0):
-        self.node = node
-        self.parent = parent
-        self.row = row
+        self.node, self.parent, self.row = node, parent, row
         self.path = parent.path + (node.data_id,) if node else ()
         self.folder = not node or node.node_type == FOLDER_TYPE
         self.enabled = not node or selectable(node)
         self.children = []
-        self.loaded = False
-        self.fetched = 0
-        self.loading = False
-        self.error = ""
+        self.loaded = self.loading = False
+        self.fetched, self.error = 0, ""
         if not self.enabled:
             self.total = ZERO
         elif self.folder:
@@ -55,12 +51,18 @@ class Entry:
         else:
             self.total = (1, parse_size_text(node.size_text) or 0, 0)
 
+    def descendants(self):
+        todo = self.children.copy()
+        while todo:
+            child = todo.pop()
+            yield child
+            todo.extend(child.children)
+
 
 class MaterialModel(QAbstractItemModel):
     def __init__(self):
         super().__init__()
-        self.root = Entry()
-        self.selection = Selection()
+        self.root, self.selection = Entry(), Selection()
         self.expanded = set()
         self.by_path = {(): self.root}
         self.partial = {}
@@ -70,9 +72,7 @@ class MaterialModel(QAbstractItemModel):
         return 4
 
     def rowCount(self, parent=QModelIndex()):
-        if parent.column() > 0:
-            return 0
-        return len(self.entry(parent).children)
+        return 0 if parent.column() > 0 else len(self.entry(parent).children)
 
     def headerData(self, section, orientation, role):
         if orientation == Qt.Horizontal and role == Role.DisplayRole:
@@ -93,9 +93,7 @@ class MaterialModel(QAbstractItemModel):
         return QModelIndex()
 
     def index_for(self, entry, col=0):
-        if entry is None or entry is self.root:
-            return QModelIndex()
-        return self.createIndex(entry.row, col, entry)
+        return self.createIndex(entry.row, col, entry) if entry and entry.parent else QModelIndex()
 
     def parent(self, index):
         return self.index_for(self.entry(index).parent)
@@ -134,40 +132,31 @@ class MaterialModel(QAbstractItemModel):
 
     def apply(self, entry, nodes, fetched):
         """仅替换该层。保留未变化子树及已展开目录，忽略失效节点。"""
-        entry.fetched = fetched
-        entry.error = ""
+        entry.fetched, entry.error = fetched, ""
         if entry.loaded and [ch.node for ch in entry.children] == nodes:
             return False
         parent = self.index_for(entry)
-        previous = {e.path: e for e in entry.children if e.folder and e.enabled}
+        previous = {(e.node.data_id, e.node.relative_path): e for e in entry.children if e.folder and e.enabled}
         if entry.children:
             self.beginRemoveRows(parent, 0, len(entry.children) - 1)
-            todo = entry.children[:]
-            while todo:
-                old = todo.pop()
-                self.by_path.pop(old.path, None)
-                todo.extend(old.children)
-            entry.children = []
+            for child in entry.descendants():
+                self.by_path.pop(child.path, None)
+            entry.children.clear()
             self.endRemoveRows()
         entry.loaded = True
         if nodes:
             self.beginInsertRows(parent, 0, len(nodes) - 1)
             for row, node in enumerate(nodes):
-                e = Entry(node, entry, row)
-                old = previous.get(e.path)
-                if old and e.enabled and e.folder and old.node.relative_path == node.relative_path:
+                old = previous.get((node.data_id, node.relative_path))
+                if old and can_expand(node):
                     old.row, old.node = row, node
-                    e = old
-                entry.children.append(e)
-            todo = entry.children[:]
-            while todo:
-                child = todo.pop()
-                if child.enabled:
-                    self.by_path[child.path] = child
-                todo.extend(child.children)
+                    entry.children.append(old)
+                else:
+                    entry.children.append(Entry(node, entry, row))
+            self.by_path.update((e.path, e) for e in entry.descendants() if e.enabled)
             self.endInsertRows()
         if previous and self.expanded:
-            self.expanded = {path for path in self.expanded if path in self.by_path}
+            self.expanded.intersection_update(self.by_path)
         old = entry.total
         entry.total = _sum(ch.total for ch in entry.children)
         delta = tuple(a - b for a, b in zip(entry.total, old))
@@ -179,8 +168,6 @@ class MaterialModel(QAbstractItemModel):
         return True
 
     def data(self, index, role=Role.DisplayRole):
-        if role not in (Role.DisplayRole, Role.CheckStateRole, Role.TextAlignmentRole, Role.DecorationRole, Role.ToolTipRole):
-            return None
         if not index.isValid():
             return None
         e = index.internalPointer()

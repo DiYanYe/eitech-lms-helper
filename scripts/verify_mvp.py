@@ -1,237 +1,144 @@
-# -*- coding: utf-8 -*-
-"""MVP 验证脚本：端到端跑通 登录 → 课程 → enc → 资料树 → 下载 → 跳过 → 作业。
-
-用法（使用 eitech-lms 环境）：
-  C:/Users/DIYAN/scoop/persist/miniconda3/envs/eitech-lms/python.exe scripts/verify_mvp.py
-  可选参数：
-    --course 计算机组成原理   目标课程名（模糊匹配）
-    --no-download             只验证链路，不下载
-    --max-files N             最多下载 N 个文件（0=全部）
-"""
+"""真实 LMS 验证。--no-download 仍会访问目标课程并写入本地报告。"""
 import argparse
 import sys
+from collections import Counter
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app import config
+from app.core import browser, downloader
+from app.core.api import courses, homework, materials
+from app.core.session import ChaoxingSession, RiskControlError, SessionExpiredError
+from app.core.storage import Storage
 
-from app import config  # noqa: E402
-from app.core import browser, downloader  # noqa: E402
-from app.core.api import courses as courses_api  # noqa: E402
-from app.core.api import homework as homework_api  # noqa: E402
-from app.core.api import materials as materials_api  # noqa: E402
-from app.core.session import ChaoxingSession, RiskControlError, SessionExpiredError  # noqa: E402
-from app.core.storage import Storage  # noqa: E402
-
-RESULTS = []   # (步骤, 是否通过, 摘要)
-TODOS = []     # 运行中发现的待办/未决点
+RESULTS, TODOS = [], []
 
 
-def step(n, title):
-    print(f"\n===== Step{n} {title} =====")
+def record(step, ok, summary):
+    RESULTS.append((step, ok, summary))
+    print(f"Step{step} {'PASS' if ok else 'FAIL'}  {summary}")
 
 
-def record(n, ok, summary):
-    RESULTS.append((n, ok, summary))
-    print(f"  → Step{n} {'PASS' if ok else 'FAIL'}：{summary}")
+def verify_download(ses, course, files, base, report, db):
+    def sync():
+        return downloader.download_course(ses, course, files, db, base, report)
+
+    results = sync()
+    counts = Counter(r.status for r in results)
+    done, skip, _ = downloader.result_counts(counts)
+    for r in results:
+        print(f"   {r.status:<12} {r.relative_path} {r.bytes_written or ''} {r.detail}")
+        if r.status == "failed":
+            TODOS.append(f"下载失败 {r.relative_path}（{r.detail}）")
+    record(5, bool(files) and done + skip + counts["forbidden"] == len(files),
+           f"成功 {done}（含更新 {counts['updated']}）/ 跳过 {skip} / 禁止 {counts['forbidden']} / 失败 {counts['failed']}")
+    repeat = sync()
+    ok = bool(repeat) and all(r.status.startswith("skip") or r.status == "forbidden" for r in repeat)
+    record(6, ok, f"复跑 {len(repeat)} 个文件，全部跳过={'是' if ok else '否'}")
 
 
-def print_tree(nodes):
-    for nd in sorted(nodes, key=lambda x: x.relative_path):
-        depth = nd.relative_path.count("/")
-        indent = "    " * depth
-        perm = "" if nd.node_type == "afolder" else ("  [禁下载]" if not nd.is_down else "")
-        size = nd.size_text or "-"
-        print(f"{indent}|- [{nd.node_type}] {nd.name}  {size}{perm}")
-
-
-def write_report(args, dl_report=None, tree=None, homework=None, course=None):
-    """按“运行时间戳分节”追加写入验证报告（保留各次运行结论）。"""
-    sections = []
-    sections.append(f"# MVP 验证报告 · {datetime.now():%Y-%m-%d %H:%M:%S}")
-    sections.append(f"- 参数：course={args.course}，no_download={args.no_download}，max_files={args.max_files}")
-    sections.append(f"- 课程：{course.name if course else '未定位'}")
-    sections.append("\n## 步骤结果\n")
-    sections.append("| 步骤 | 结果 | 摘要 |")
-    sections.append("| --- | --- | --- |")
-    for n, ok, summary in RESULTS:
-        sections.append(f"| Step{n} | {'PASS' if ok else 'FAIL'} | {summary} |")
-    if tree is not None:
-        folders = [n for n in tree.nodes if n.node_type == "afolder"]
-        files = [n for n in tree.nodes if n.node_type not in ("afolder", "tch-courseware")]
-        sections.append(f"\n## 资料树摘要\n\n- 文件夹 {len(folders)} 个，文件 {len(files)} 个，"
-                        f"页面声明总数 {tree.total_declared}")
-        for nd in tree.nodes:
-            if nd.node_type == "afolder":
-                sections.append(f"- 目录：{nd.relative_path}（子节点 {len(nd.children)}）")
-    if dl_report is not None:
-        if dl_report.results:
-            sections.append("\n## 下载明细\n")
-            for r in dl_report.results:
-                size = f"{r.bytes_written} bytes" if r.bytes_written else ""
-                sections.append(f"- `{r.status}` {r.relative_path} {size} {r.detail}")
-    if homework is not None:
-        sections.append("\n## 作业列表\n")
-        if homework:
-            for h in homework:
-                sections.append(f"- [{h.status or '无状态'}] {h.title}（{h.time_text or '无时间'}）")
-        else:
-            sections.append("- （无作业或未获取）")
+def write_report(args, course, tree, report, tasks):
+    lines = [f"# MVP 验证报告 · {datetime.now():%Y-%m-%d %H:%M:%S}",
+             f"- 参数 course={args.course}，no_download={args.no_download}，max_files={args.max_files}",
+             f"- 课程 {course.name if course else '未定位'}", "\n## 步骤结果\n",
+             "| 步骤 | 结果 | 摘要 |", "| --- | --- | --- |"]
+    lines.extend(f"| Step{n} | {'PASS' if ok else 'FAIL'} | {msg} |" for n, ok, msg in RESULTS)
+    if tree:
+        lines.append("\n## 资料树摘要\n")
+        lines.extend(f"- 目录 {n.relative_path}（子节点 {len(n.children)}）"
+                     for n in tree.nodes if n.node_type == materials.FOLDER_TYPE)
+    if report.results:
+        lines.append("\n## 下载明细\n")
+        lines.extend(f"- {r.status} {r.relative_path} {r.bytes_written} bytes {r.detail}" for r in report.results)
+    if tasks is not None:
+        lines.append("\n## 作业列表\n")
+        lines.extend([f"- [{h.status or '无状态'}] {h.title}（{h.time_text or '无时间'}）" for h in tasks] or ["- 无作业"])
     if TODOS:
-        sections.append("\n## TODO / 未决点\n")
-        for t in TODOS:
-            sections.append(f"- {t}")
+        lines.append("\n## TODO / 未决点\n")
+        lines.extend(f"- {note}" for note in TODOS)
     config.REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(config.REPORT_PATH, "a", encoding="utf-8") as f:
-        f.write("\n\n".join(sections) + "\n\n---\n")
-    print(f"\n报告已写入：{config.REPORT_PATH}")
+    with config.REPORT_PATH.open("a", encoding="utf-8") as out:
+        out.write("\n".join(lines) + "\n\n---\n")
+    print(f"报告已写入 {config.REPORT_PATH}")
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="超星 LMS MVP 验证")
-    ap.add_argument("--course", default=config.TARGET_COURSE_NAME, help="目标课程名（模糊匹配）")
-    ap.add_argument("--no-download", action="store_true", help="只验证链路，不下载")
-    ap.add_argument("--max-files", type=int, default=0, help="最多下载 N 个文件，0=全部")
-    args = ap.parse_args()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--course", default=config.TARGET_COURSE_NAME, help="目标课程名（模糊匹配）")
+    parser.add_argument("--no-download", action="store_true", help="只验证链路，不下载")
+    parser.add_argument("--max-files", type=int, default=0, help="最多下载 N 个文件，0=全部")
+    args = parser.parse_args()
     RESULTS.clear()
     TODOS.clear()
-
-    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    config.DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
-
-    # ---------- Step1 会话获取（无本地缓存时才启动浏览器） ----------
-    step(1, "会话获取（本地缓存优先）")
+    course = tree = tasks = None
+    report = downloader.DownloadReport()
+    step = 1
     try:
-        cookies = browser.load_cookies()
-        if cookies:
-            record(1, True, f"复用本地 Cookie 缓存：{len(cookies)} 项（免登录）")
-        else:
-            cookies, _ua = browser.login_interactive()
-            browser.save_cookies(cookies)
-            record(1, "vc3" in cookies,
-                   "手动登录完成")
-    except Exception as e:
-        record(1, False, f"会话获取失败：{type(e).__name__}")
-        write_report(args)
-        return 1
-    if not ("vc3" in cookies):
-        write_report(args)
-        return 1
-
-    ses = ChaoxingSession(cookies)
-
-    # ---------- Step2 课程列表（缓存失效则停止） ----------
-    step(2, "课程列表（POST courselistdata）")
-    course_list = None
-    try:
-        course_list = courses_api.fetch_course_list(ses)
+        with ExitStack() as stack:
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            config.DOWNLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+            cookies = browser.load_cookies()
+            if cookies:
+                record(1, True, "复用本地登录缓存")
+            else:
+                cookies, _ = browser.login_interactive()
+                browser.save_cookies(cookies)
+                record(1, "vc3" in cookies, "手动登录完成")
+            if "vc3" not in cookies:
+                return 1
+            ses = ChaoxingSession(cookies)
+            stack.callback(ses.close)
+            step = 2
+            all_courses = courses.fetch_course_list(ses)
+            course = next((c for c in all_courses if args.course in c.name), None)
+            if not course:
+                record(2, False, f"共 {len(all_courses)} 门课，未找到名称含“{args.course}”的课程")
+                for c in all_courses[:20]:
+                    print(f"   - {c.name}")
+                return 1
+            record(2, True, f"共 {len(all_courses)} 门课，目标“{course.name}”（courseId={course.course_id}, clazzId={course.clazz_id}）")
+            step = 0
+            ctx = courses.open_study_page(ses, course)
+            record(3, bool(ctx.stuenc and ctx.work_list_url),
+                   f"学习页授权{'有效' if ctx.stuenc else '缺失'}，作业入口{'有效' if ctx.work_list_url else '缺失'}")
+            tree = materials.fetch_tree(ses, course, ctx.stuenc)
+            folders = sum(n.node_type == materials.FOLDER_TYPE for n in tree.nodes)
+            files = [n for n in tree.nodes if n.node_type != materials.FOLDER_TYPE and not n.special]
+            for n in sorted(tree.nodes, key=lambda n: n.relative_path):
+                perm = " [禁下载]" if not n.is_down and n.node_type != materials.FOLDER_TYPE else ""
+                print(f"{'    ' * n.relative_path.count('/')}|- [{n.node_type}] {n.name} {n.size_text or '-'}{perm}")
+            complete = tree.totals_match and not (tree.todos and folders)
+            record(4, bool(tree.nodes) and complete, f"文件夹 {folders} 个 / 文件 {len(files)} 个 / "
+                   f"目录授权{'有' if tree.coursedata_enc else '无'} / 根目录 {tree.total_declared} 项")
+            TODOS.extend(tree.todos)
+            if args.no_download:
+                for n in (5, 6):
+                    record(n, True, "已跳过（--no-download）")
+            elif complete:
+                db = Storage()
+                stack.callback(db.close)
+                verify_download(ses, course, files[:args.max_files or None],
+                                materials.root_url(course, ctx.stuenc), report, db)
+            else:
+                record(5, False, "目录不完整，未执行下载")
+                return 3
+            tasks = homework.fetch_homework(ses, ctx.work_list_url)
+            for task in tasks:
+                print(f"   [{task.status or '?'}] {task.title}  {task.time_text}")
+            record(7, bool(tasks), f"共获取 {len(tasks)} 条作业")
+            return int(any(not ok for _, ok, _ in RESULTS))
     except Exception as exc:
-        ses.close()
-        if isinstance(exc, SessionExpiredError):
+        if step == 2 and isinstance(exc, SessionExpiredError):
             browser.discard_cookies()
-        record(2, False, f"课程列表已停止（{type(exc).__name__}）")
-        write_report(args)
-        return 2
-    target = next((c for c in course_list if args.course in c.name), None)
-    detail = f"共 {len(course_list)} 门课；"
-    if target:
-        detail += (f"目标“{target.name}”已定位（courseId={target.course_id}, "
-                   f"clazzId={target.clazz_id}, cpi={target.cpi or '?'}）")
-    else:
-        detail += f"未找到名称含“{args.course}”的课程"
-        for c in course_list[:20]:
-            print(f"   - {c.name}")
-    record(2, target is not None, detail)
-    if target is None:
-        ses.close()
-        write_report(args)
-        return 1
-    course = target
-    tree = None
-    homework = None
-    dl_report = downloader.DownloadReport()
-    exit_code = 0
-    storage = None
-    try:
-        # ---------- Step3 学习页 enc ----------
-        step(3, "学习页三 enc 提取（stuenc / work-enc；coursedata-enc 在 Step4）")
-        ctx = courses_api.open_study_page(ses, target)
-        ok3 = bool(ctx.stuenc) and bool(ctx.work_list_url)
-        wl = ctx.work_list_url.split("?")[0] + ("?…" if ctx.work_list_url else "")
-        record(3, ok3, f"学习页面授权（{'有效' if ctx.stuenc else '缺失'}）；"
-                       f"work_list={wl or '缺失'}")
-        if not ctx.stuenc:
-            TODOS.append("学习页未提取到 stuenc，需核查 stucoursemiddle 跳转链")
-
-        # ---------- Step4 资料树 ----------
-        step(4, "资料树递归（stu-datalist + isAjax 文件夹遍历）")
-        tree = materials_api.fetch_tree(ses, target, ctx.stuenc)
-        folders = [n for n in tree.nodes if n.node_type == "afolder"]
-        files = [n for n in tree.nodes if n.node_type not in ("afolder", "tch-courseware")]
-        print_tree(tree.nodes)
-        record(4, bool(tree.nodes) and tree.totals_match and not (tree.todos and folders),
-               f"文件夹 {len(folders)} 个 / 文件 {len(files)} 个 / "
-                                    f"coursedata-enc={'有' if tree.coursedata_enc else '无'} / "
-                                    f"页面声明总数 {tree.total_declared}")
-        TODOS.extend(tree.todos)
-
-        # ---------- Step5 完整下载 ----------
-        if args.no_download:
-            record(5, True, "已跳过（--no-download）")
-            record(6, True, "已跳过（--no-download）")
-        else:
-            storage = Storage()
-            todo_files = files if args.max_files == 0 else files[:args.max_files]
-            step(5, f"单课程完整下载（{len(todo_files)} 个文件，顺序 + 随机延迟）")
-            referer = materials_api.root_url(target, ctx.stuenc)
-            if not tree.totals_match or (tree.todos and folders):
-                raise ValueError("目录不完整，未执行下载")
-            results = downloader.download_course(ses, target, todo_files, storage, referer, dl_report)
-            for r in results:
-                size = f"（{r.bytes_written} bytes）" if r.bytes_written else ""
-                print(f"   {r.status:<12} {r.relative_path} {size} {r.detail}")
-            n_done = sum(1 for r in results if r.status in ("done", "reused"))
-            n_upd = sum(1 for r in results if r.status == "updated")
-            n_skip = sum(1 for r in results if r.status.startswith("skip"))
-            n_forb = sum(1 for r in results if r.status == "forbidden")
-            n_fail = sum(1 for r in results if r.status == "failed")
-            # 首次运行应为全 done；复跑场景全 skip 也是预期（跳过逻辑生效）；
-            # updated = 时间戳校验判定平台较新，已覆盖本地旧文件
-            all_accounted = (n_done + n_upd + n_skip + n_forb) == len(todo_files)
-            record(5, n_fail == 0 and all_accounted and len(todo_files) > 0,
-                   f"成功 {n_done + n_upd}（含更新 {n_upd}）/ 跳过 {n_skip} / 禁止 {n_forb} / 失败 {n_fail}")
-            TODOS.extend([f"下载失败：{r.relative_path}（{r.detail}）"
-                          for r in results if r.status == "failed"])
-
-            # ---------- Step6 二次下载验证跳过 ----------
-            step(6, "二次下载验证跳过逻辑")
-            results2 = downloader.download_course(ses, target, todo_files, storage, referer, dl_report)
-            all_skip = bool(results2) and all(
-                r.status.startswith("skip") or r.status == "forbidden" for r in results2)
-            record(6, all_skip, f"复跑 {len(results2)} 个文件，全部跳过={'是' if all_skip else '否'}")
-
-        # ---------- Step7 作业列表 ----------
-        step(7, "作业列表（work/list）")
-        homework = homework_api.fetch_homework(ses, ctx.work_list_url)
-        for h in homework:
-            print(f"   [{h.status or '?'}] {h.title}  {h.time_text}")
-        record(7, bool(homework), f"共获取 {len(homework)} 条作业")
-
-    except (RiskControlError, SessionExpiredError) as e:
-        record(0, False, f"链路中止：{e}")
-        TODOS.append(str(e))
-        exit_code = 2
-    except Exception as e:  # 未知异常：记录后退出，报告照常生成
-        record(0, False, f"未预期异常：{type(e).__name__}")
-        TODOS.append(f"未预期异常：{type(e).__name__}")
-        exit_code = 3
+        stopped = isinstance(exc, (RiskControlError, SessionExpiredError))
+        message = f"链路中止（{exc if stopped else type(exc).__name__}）"
+        record(step, False, message)
+        TODOS.append(message)
+        return step or (2 if stopped else 3)
     finally:
-        ses.close()
-        if storage:
-            storage.close()
-        write_report(args, dl_report=dl_report, tree=tree, homework=homework, course=course)
-    return exit_code or int(any(not ok for _, ok, _ in RESULTS))
+        write_report(args, course, tree, report, tasks)
 
 
 if __name__ == "__main__":

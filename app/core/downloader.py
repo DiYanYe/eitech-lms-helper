@@ -2,7 +2,6 @@
 import hashlib
 import os
 import re
-import tempfile
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -14,9 +13,9 @@ import httpx
 
 from app import config
 from app.core.api.courses import course_key
-from app.core.api.materials import FOLDER_TYPE, selectable
-from app.core.session import Cancelled, RiskControlError, SessionExpiredError
-from app.utils import parse_size_text, path_key, sanitize_filename
+from app.core.api.materials import FOLDER_TYPE, SPECIAL_TYPES, selectable
+from app.core.session import Cancelled
+from app.utils import parse_size_text, path_key, sanitize_filename, staged_file
 
 
 @dataclass
@@ -32,11 +31,22 @@ class DownloadReport:
     results: list = field(default_factory=list)
 
 
-def _final_path(root, course_name, relative_path):
+SUCCESS = ("done", "updated", "reused")
+
+
+def result_counts(counts):
+    """界面、工作线程与验证报告共用终态分组，进行中的任务不计入。"""
+    done = sum(counts[s] for s in SUCCESS)
+    skip = sum(n for s, n in counts.items() if s.startswith("skip"))
+    other = sum(counts[s] for s in ("conflict", "forbidden", "failed", "cancelled"))
+    return done, skip, other
+
+
+def _final_path(course_dir, relative_path):
     parts = [sanitize_filename(p) for p in relative_path.split("/") if p]
     if not parts:
         raise ValueError("空文件名")
-    return root.joinpath(sanitize_filename(course_name), *parts)
+    return course_dir.joinpath(*parts)
 
 
 def _legacy_path(course_dir, dest, old):
@@ -47,13 +57,10 @@ def _legacy_path(course_dir, dest, old):
     legacy = course_dir / "资料" / dest.relative_to(course_dir)
     if recorded.parent not in (dest.parent, legacy.parent):
         return dest
-    suffix = re.escape(dest.suffix)
-    if not re.fullmatch(re.escape(dest.stem) + r"(?:\([1-9]\d*\)|_\d{10})?" + suffix,
+    if not re.fullmatch(re.escape(dest.stem) + r"(?:\([1-9]\d*\)|_\d{10})?" + re.escape(dest.suffix),
                         recorded.name, re.IGNORECASE):
         return dest
-    if recorded != dest and recorded.is_file():
-        return recorded
-    return dest
+    return recorded if recorded != dest and recorded.is_file() else dest
 
 
 def _stamp(path):
@@ -73,9 +80,8 @@ def _same_time(node, rec):
     text = _time_text(node)
     if text and rec.get("time_text"):
         return text == rec["time_text"]
-    if text and rec["remote_mtime"] and not rec.get("time_text"):
-        if text == datetime.fromtimestamp(rec["remote_mtime"]).strftime("%m-%d %H:%M"):
-            return True
+    if text and rec["remote_mtime"] and text == datetime.fromtimestamp(rec["remote_mtime"]).strftime("%m-%d %H:%M"):
+        return True
     return node.remote_mtime == rec["remote_mtime"]
 
 
@@ -194,9 +200,9 @@ def download_course(ses, course, files, storage, referer: str, report: DownloadR
                     root=None, on_result=None, on_progress=None, should_stop=None):
     root = Path(root or config.DOWNLOAD_ROOT).resolve()
     account, key = ses.account, course_key(course)
-    files = list(files)
+    files = tuple(files)
     course_dir = root / sanitize_filename(course.name)
-    paths = [_final_path(root, course.name, n.relative_path) for n in files]
+    paths = [_final_path(course_dir, n.relative_path) for n in files]
     targets = {}
     collisions = set()
     for n, dest in zip(files, paths):
@@ -237,10 +243,10 @@ def download_course(ses, course, files, storage, referer: str, report: DownloadR
         if node.object_id:
             objects[node.object_id][pk] = rec
 
-    def reuse(node, dest, out):
+    def reuse(node, target_key, out):
         # objectId 不是内容哈希。还需版本一致，且边复制边验证曾下载的 SHA-256。
         for pk, source in objects.get(node.object_id, {}).items():
-            if (pk == path_key(dest) or records.get(pk) is not source or not source["sha256"]
+            if (pk == target_key or records.get(pk) is not source or not source["sha256"]
                     or not _same_time(node, source) or source["size_text"] != node.size_text):
                 continue
             src = Path(source["local_path"])
@@ -258,21 +264,22 @@ def download_course(ses, course, files, storage, referer: str, report: DownloadR
 
     def handle(node, dest):
         rel = node.relative_path
-        if node.special or not node.is_down or node.node_type in ("afolder", "tch-courseware"):
+        if node.special or not node.is_down or node.node_type == FOLDER_TYPE or node.node_type in SPECIAL_TYPES:
             return DownloadResult(rel, "forbidden", "目录或教师未开放下载")
         if not node.data_id:
             return DownloadResult(rel, "failed", "缺少资料编号")
-        if path_key(dest) in collisions:
+        pk = path_key(dest)
+        if pk in collisions:
             return DownloadResult(rel, "conflict", "多项资料对应同一目标路径，请分别选择")
         old = legacy.get(rel)
-        if path_key(dest) not in records and old:
+        if pk not in records and old:
             previous = _legacy_path(course_dir, dest, old)
-            if previous != dest and path_key(previous) in targets:
+            pk = path_key(previous)
+            if previous != dest and pk in targets:
                 return DownloadResult(rel, "conflict", "历史保存位置与本批其他文件冲突")
             dest = previous
         if not dest.resolve().is_relative_to(root) or dest.is_symlink():
             return DownloadResult(rel, "conflict", "目标路径指向链接或下载目录外")
-        pk = path_key(dest)
         identity = (node.data_id, pk, node.object_id, node.remote_mtime)
         if identity in seen:
             return DownloadResult(rel, "skip_record", "批次中已处理")
@@ -283,9 +290,8 @@ def download_course(ses, course, files, storage, referer: str, report: DownloadR
             if stamp:
                 return DownloadResult(rel, "conflict", "其他课程或账号已使用此路径，请更改下载目录")
             rec = None
-        historical = not rec
-        if not rec:
-            rec = _legacy_record(node, dest, old, stamp)
+        historical = rec is None
+        rec = rec or _legacy_record(node, dest, old, stamp)
         verified = False
         if rec and stamp and rec["sha256"] and stamp[0] == rec["bytes_total"] and stamp[1] != rec["local_ns"]:
             verified = _read_local(dest, None, check)[1] == rec["sha256"]
@@ -304,17 +310,11 @@ def download_course(ses, course, files, storage, referer: str, report: DownloadR
             if _read_local(dest, None, check)[1] != rec["sha256"]:
                 return DownloadResult(rel, "conflict", "本地内容已修改，已保留")
         check()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        temp = tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".eitech-", suffix=".part", delete=False)
-        part = Path(temp.name)
-        try:
-            with temp:
-                copied = reuse(node, dest, temp)
-                if copied:
-                    count, digest = copied
-                else:
-                    progress = (lambda w, t: on_progress(node, w, t)) if on_progress else None
-                    count, digest = _download(ses, course, node, referer, temp, check, progress)
+        with staged_file(dest) as (temp, part):
+            copied = reuse(node, pk, temp)
+            progress = (lambda w, t: on_progress(node, w, t)) if on_progress else None
+            count, digest = copied or _download(ses, course, node, referer, temp, check, progress)
+            temp.close()
             if node.remote_mtime is not None:
                 os.utime(part, (node.remote_mtime, node.remote_mtime))
             check()
@@ -327,16 +327,12 @@ def download_course(ses, course, files, storage, referer: str, report: DownloadR
             remember(node, dest, _stamp(dest), digest, immediate=True)
             status = "reused" if copied else "updated" if action == "update" else "done"
             return DownloadResult(rel, status, "本地校验并复制" if copied else reason, count)
-        finally:
-            part.unlink(missing_ok=True)
 
     try:
         for node, dest in zip(files, paths):
             try:
                 check()
                 result = handle(node, dest)
-            except (RiskControlError, SessionExpiredError):
-                raise
             except Cancelled:
                 result = DownloadResult(node.relative_path, "cancelled", "已取消")
             except (httpx.HTTPError, OSError, _InvalidFile, ValueError) as e:

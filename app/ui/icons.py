@@ -1,96 +1,55 @@
-# -*- coding: utf-8 -*-
-"""文件类型图标：加载 assets/ 目录下的彩色 SVG（与 docs/ui-demo.html 同源素材）。
+"""SVG 文件图标，缺失时按扩展名绘制徽章。"""
+from functools import cache
 
-未提供素材的类型（压缩包/未知）回退为灰底扩展名徽章（QPainter 绘制）。
-"""
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-from app import config
+from app.config import ASSET_DIR
 
-ICON_DIR = config.ASSET_DIR
-_SVG_MAP = {
-    "pdf": "filetype-pdf.svg",
-    "doc": "filetype-doc.svg", "docx": "filetype-doc.svg",
-    "ppt": "filetype-ppt.svg", "pptx": "filetype-ppt.svg",
-    "mp4": "filetype-video.svg", "mov": "filetype-video.svg", "avi": "filetype-video.svg",
-    "mkv": "filetype-video.svg", "flv": "filetype-video.svg",
-    "mp3": "filetype-audio.svg", "wav": "filetype-audio.svg", "m4a": "filetype-audio.svg",
-    "flac": "filetype-audio.svg", "aac": "filetype-audio.svg",
-}
-_cache: dict = {}
+_TYPES = {ext: name for name, exts in (
+    ("pdf", ["pdf"]), ("doc", ["doc", "docx"]), ("ppt", ["ppt", "pptx"]),
+    ("video", ["mp4", "mov", "avi", "mkv", "flv"]), ("audio", ["mp3", "wav", "m4a", "flac", "aac"])
+) for ext in exts}
 
 
-def file_icon(ext: str) -> QIcon:
-    """扩展名 → 彩色 SVG 图标（22pt @2x 渲染，保证高分屏清晰）。"""
+@cache
+def file_icon(ext):
     ext = (ext or "").lower()
-    if ext in _cache:
-        return _cache[ext]
-    icon = None
-    name = _SVG_MAP.get(ext)
-    if name and (ICON_DIR / name).exists():
-        renderer = QSvgRenderer(str(ICON_DIR / name))
-        if renderer.isValid():
-            pm = QPixmap(44, 44)
-            pm.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pm)
-            renderer.render(painter)
-            painter.end()
-            pm.setDevicePixelRatio(2.0)
-            icon = QIcon(pm)
-    if icon is None:
-        icon = _badge_icon((ext[:4] or "file").upper())
-    _cache[ext] = icon
-    return icon
+    if ext in _TYPES:
+        path = ASSET_DIR / f"filetype-{_TYPES[ext]}.svg"
+        if path.exists() and (svg := QSvgRenderer(str(path))).isValid():
+            pixmap = QPixmap(44, 44)
+            pixmap.fill(Qt.transparent)
+            with QPainter(pixmap) as painter:
+                svg.render(painter)
+            pixmap.setDevicePixelRatio(2)
+            return QIcon(pixmap)
+    return _badge((ext[:4] or "file").upper(), 44, 1, 10, 12, "#F1EFEA", "#6E6A62")
 
 
-def app_icon() -> QIcon:
-    """应用图标（托盘/窗口）：优先加载 assets/logo.*（正式 logo 落地零代码接入），
-    否则绘制品牌占位图（VI 红 #92071C 圆角底 + 白「东」）。"""
-    if "app" in _cache:
-        return _cache["app"]
+@cache
+def app_icon():
     for name in ("logo.png", "logo.ico", "logo.svg"):
-        path = ICON_DIR / name
-        if path.exists():
-            icon = QIcon(str(path))
-            if not icon.isNull():
-                _cache["app"] = icon
-                return icon
-            break
-    pm = QPixmap(128, 128)
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#92071C"))
-    painter.drawRoundedRect(2, 2, 124, 124, 28, 28)
-    painter.setPen(QColor("#FFFFFF"))
-    font = QFont("Microsoft YaHei UI")
-    font.setPixelSize(72)
-    font.setBold(True)
-    painter.setFont(font)
-    painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "东")
-    painter.end()
-    icon = QIcon(pm)
-    _cache["app"] = icon
-    return icon
+        path = ASSET_DIR / name
+        if path.exists() and not (icon := QIcon(str(path))).isNull():
+            return icon
+    return _badge("东", 128, 2, 28, 72, "#92071C", "#FFFFFF")
 
 
-def _badge_icon(text: str) -> QIcon:
-    pm = QPixmap(44, 44)
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#F1EFEA"))
-    painter.drawRoundedRect(1, 1, 42, 42, 10, 10)
-    painter.setPen(QColor("#6E6A62"))
-    font = QFont("Microsoft YaHei UI")
-    font.setPixelSize(12)
-    font.setBold(True)
-    painter.setFont(font)
-    painter.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, text)
-    painter.end()
-    pm.setDevicePixelRatio(2.0)
-    return QIcon(pm)
+def _badge(text, size, pad, radius, pixels, background, foreground):
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    with QPainter(pixmap) as painter:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(background))
+        painter.drawRoundedRect(pad, pad, size - 2 * pad, size - 2 * pad, radius, radius)
+        painter.setPen(QColor(foreground))
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(pixels)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(pixmap.rect(), Qt.AlignCenter, text)
+    pixmap.setDevicePixelRatio(2 if size == 44 else 1)
+    return QIcon(pixmap)

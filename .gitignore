@@ -11,6 +11,6 @@ docs/MVP验证报告.md
 build/
 dist/
 
-# 本地 IDE/计划文档
+# 本地工具与历史演示导出
 .trae/
-东方理工LMS助手-开发方案.md
+/ui-demo.zip

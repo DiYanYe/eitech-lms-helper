@@ -1,17 +1,16 @@
 """课程资料页。快照用于首屏，展开和下载只请求需要的目录。"""
 import os
 import time
+from collections import defaultdict
 
-from PySide6.QtCore import Qt, QSettings, QSize, QUrl, Signal
+from PySide6.QtCore import Qt, QSettings, QSignalBlocker, QSize, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QPushButton, QTreeView, QWidget,
-)
+from PySide6.QtWidgets import QFileDialog, QFrame, QHeaderView, QLabel, QTreeView, QWidget
 
 from app import config
 from app.core.api.courses import course_key, material_page_url
 from app.ui.material_model import MaterialModel
-from app.ui.widgets import CoursePicker, ElidedLabel, RoundedHeader, page_shell
+from app.ui.widgets import CoursePicker, ElidedLabel, RoundedHeader, button, page_shell, row
 from app.ui.theme import fmt_bytes
 
 DEFAULT_DIR = str(config.DOWNLOAD_ROOT)
@@ -45,112 +44,43 @@ class MaterialsPage(QWidget):
     def __init__(self, toast=None, parent=None):
         super().__init__(parent)
         self._toast = toast or (lambda s: None)
-        self._courses = []
-        self._course_index = 0
-        self._models = {}
-        self._model = None
-        self._restoring = False
+        self._courses, self._models, self._model = [], defaultdict(MaterialModel), None
         self._settings = QSettings("eitech", "lms-helper")
         self.download_dir = self._settings.value("download/dir", DEFAULT_DIR)
-
-        lay = page_shell(
-            self, "资料下载",
-            "点箭头展开，点行勾选。默认选中全部可下载资料，"
-            "包含尚未展开的文件夹。教师课件与未开放项自动排除。")
-
-        # ---- 工具栏：课程 / 全选 / 浏览器打开 / 下载目录 ----
-        bar = QHBoxLayout()
-        bar.setSpacing(10)
+        layout = page_shell(self, "资料下载", "点箭头展开，点行勾选。默认选中全部可下载资料，"
+                            "包含尚未展开的文件夹。教师课件与未开放项自动排除。")
         self._picker = CoursePicker()
-        self._picker.picked.connect(self._on_course_changed)
+        self._picker.picked.connect(self._bind_current)
         self._picker.manage_requested.connect(self.manage_requested.emit)
-        bar.addWidget(self._picker)
-
-        self._sel_all_btn = QPushButton("全选")
-        self._sel_all_btn.setObjectName("Ghost")
-        self._sel_all_btn.clicked.connect(self.select_all)
-        bar.addWidget(self._sel_all_btn)
-
-        self._refresh_btn = QPushButton("⟳  刷新")
-        self._refresh_btn.setObjectName("Ghost")
-        self._refresh_btn.setToolTip("刷新根目录和已展开的文件夹")
-        self._refresh_btn.clicked.connect(self._refresh_current)
-        bar.addWidget(self._refresh_btn)
-
-        browse_btn = QPushButton("🌐 浏览器打开")
-        browse_btn.setObjectName("Ghost")
-        browse_btn.setToolTip("在系统浏览器中打开当前课程的资料页")
-        browse_btn.clicked.connect(self._open_in_browser)
-        bar.addWidget(browse_btn)
-
-        divider = QFrame()
-        divider.setObjectName("VLine")
+        self._sel_all_btn = button("全选", self.select_all)
+        self._refresh_btn = button("⟳  刷新", self._refresh_current, "刷新根目录和已展开的文件夹")
+        browse = button("🌐 浏览器打开", self._open_in_browser, "在系统浏览器中打开当前课程的资料页")
+        divider = QFrame(objectName="VLine")
         divider.setFixedSize(1, 22)
-        bar.addWidget(divider)
+        directory = QFrame(objectName="DirBox", minimumWidth=280)
+        self._dir_path = ElidedLabel(objectName="DirPath")
+        row(QLabel("下载到", objectName="Muted"), (self._dir_path, 1),
+            button("更改", self._pick_dir, "弹出系统目录选择对话框"),
+            button("打开", self._open_dir, "在系统资源管理器中打开当前下载目录"),
+            parent=directory, margins=(12, 6, 6, 6), spacing=8)
+        layout.addLayout(row(self._picker, self._sel_all_btn, self._refresh_btn, browse, divider,
+                             (directory, 1), spacing=10))
 
-        dir_box = QFrame()
-        dir_box.setObjectName("DirBox")
-        dir_box.setMinimumWidth(280)
-        dir_lay = QHBoxLayout(dir_box)
-        dir_lay.setContentsMargins(12, 6, 6, 6)
-        dir_lay.setSpacing(8)
-        dir_label = QLabel("下载到")
-        dir_label.setObjectName("Muted")
-        dir_lay.addWidget(dir_label)
-        self._dir_path = ElidedLabel()
-        self._dir_path.setObjectName("DirPath")
-        dir_lay.addWidget(self._dir_path, 1)
-        change_btn = QPushButton("更改")
-        change_btn.setObjectName("Ghost")
-        change_btn.setToolTip("弹出系统目录选择对话框")
-        change_btn.clicked.connect(self._pick_dir)
-        dir_lay.addWidget(change_btn)
-        open_btn = QPushButton("打开")
-        open_btn.setObjectName("Ghost")
-        open_btn.setToolTip("在系统资源管理器中打开当前下载目录")
-        open_btn.clicked.connect(self._open_dir)
-        dir_lay.addWidget(open_btn)
-        bar.addWidget(dir_box, 1)
-        lay.addLayout(bar)
-
-        # ---- 资料树 ----
-        self._tree = CheckTree()
-        self._tree.setObjectName("MatTree")   # theme.py 按名注入数据列左右留白
+        self._tree = CheckTree(objectName="MatTree", uniformRowHeights=True, expandsOnDoubleClick=False,
+                               selectionMode=QTreeView.NoSelection, iconSize=QSize(22, 22), frameShape=QFrame.NoFrame)
         self._tree.setHeader(RoundedHeader(self._tree))
-        self._tree.setUniformRowHeights(True)
-        self._tree.setExpandsOnDoubleClick(False)
         self._tree.expanded.connect(self._expanded)
         self._tree.collapsed.connect(self._collapsed)
-        self._tree.setSelectionMode(QTreeView.NoSelection)
-        self._tree.setIconSize(QSize(22, 22))
-        self._tree.setFrameShape(QFrame.NoFrame)
         self._tree.node_clicked.connect(self._on_node_clicked)
-        self._notice = QLabel()
-        self._notice.setObjectName("Muted")
-        self._notice.setWordWrap(True)
-        self._notice.setTextFormat(Qt.PlainText)
-        lay.addWidget(self._notice)
-        lay.addWidget(self._tree, 1)
-        # ---- 底部结算栏 ----
-        foot = QFrame()
-        foot.setObjectName("Card")
-        foot_lay = QHBoxLayout(foot)
-        foot_lay.setContentsMargins(20, 14, 20, 14)
-        foot_lay.setSpacing(12)
-        self._sum = QLabel("已选 <b>0</b> 个文件")
-        self._sum.setTextFormat(Qt.TextFormat.RichText)
-        foot_lay.addWidget(self._sum)
-        self._size_hint = QLabel("")
-        self._size_hint.setObjectName("Muted")
-        foot_lay.addWidget(self._size_hint)
-        foot_lay.addStretch(1)
-        self._dl_btn = QPushButton("开始下载 →")
-        self._dl_btn.setObjectName("Primary")
-        self._dl_btn.setEnabled(False)
-        self._dl_btn.clicked.connect(self._emit_download)
-        foot_lay.addWidget(self._dl_btn)
-        lay.addWidget(foot)
-
+        self._notice = QLabel(objectName="Muted", wordWrap=True, textFormat=Qt.PlainText)
+        layout.addWidget(self._notice)
+        layout.addWidget(self._tree, 1)
+        foot = QFrame(objectName="Card")
+        self._sum = QLabel(textFormat=Qt.RichText)
+        self._size_hint = QLabel(objectName="Muted")
+        self._dl_btn = button("开始下载 →", self._emit_download, style="Primary", enabled=False)
+        row(self._sum, self._size_hint, None, self._dl_btn, parent=foot, margins=(20, 14, 20, 14), spacing=12)
+        layout.addWidget(foot)
         self._update_dir_ui()
         self._bind_current()
 
@@ -158,19 +88,16 @@ class MaterialsPage(QWidget):
         prev = self.current_course()
         key = course_key(prev) if prev else None
         self._courses = list(courses)
-        keys = [course_key(c) for c in courses]
-        self._models = {k: m for k, m in self._models.items() if k in keys}
-        self._course_index = keys.index(key) if key in keys else 0
-        self._picker.set_items([c.name for c in courses], self._course_index)
+        keys = [course_key(c) for c in self._courses]
+        for unused in self._models.keys() - set(keys):
+            del self._models[unused]
+        self._picker.set_items([c.name for c in self._courses], keys.index(key) if key in keys else 0)
         self._bind_current()
 
     def current_course(self):
-        if 0 <= self._course_index < len(self._courses):
-            return self._courses[self._course_index]
-
-    def _on_course_changed(self, index):
-        self._course_index = index
-        self._bind_current()
+        index = self._picker.current_index()
+        if 0 <= index < len(self._courses):
+            return self._courses[index]
 
     def has_entry(self, course, entry):
         m = self._models.get(course_key(course))
@@ -180,47 +107,32 @@ class MaterialsPage(QWidget):
         if self._model:
             self._model.scroll = self._tree.verticalScrollBar().value()
         course = self.current_course()
-        if not course:
-            self._tree.setModel(None)
-            self._model = None
-            self._update_summary()
-            return
-        key = course_key(course)
-        if key not in self._models:
-            self._models[key] = MaterialModel()
-        self._model = self._models[key]
+        self._model = self._models[course_key(course)] if course else None
         self._tree.setModel(self._model)
-        header = self._tree.header()
-        header.setSectionResizeMode(0, QHeaderView.Stretch)
-        header.setResizeContentsPrecision(40)
-        for col in (1, 2, 3):
-            header.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        self._restore(self._model.scroll)
-        self._request(self._model.root)
+        if self._model:
+            header = self._tree.header()
+            header.setResizeContentsPrecision(40)
+            header.setSectionResizeMode(QHeaderView.ResizeToContents)
+            header.setSectionResizeMode(0, QHeaderView.Stretch)
+            self._restore(self._model.scroll)
+            self._request(self._model.root)
         self._update_summary()
 
     def _restore(self, scroll):
-        self._restoring = True
-        try:
+        with QSignalBlocker(self._tree):
             for path in sorted(self._model.expanded, key=len):
-                e = self._model.by_path.get(path)
-                if e:
-                    self._tree.expand(self._model.index_for(e))
+                if entry := self._model.by_path.get(path):
+                    self._tree.expand(self._model.index_for(entry))
             self._tree.verticalScrollBar().setValue(scroll)
-        finally:
-            self._restoring = False
 
     def _expanded(self, index):
-        if not self._restoring:
-            e = self._model.entry(index)
-            if not e.folder or not e.enabled:
-                return
-            self._model.expanded.add(e.path)
-            self._request(e)
+        entry = self._model.entry(index)
+        if entry.folder and entry.enabled:
+            self._model.expanded.add(entry.path)
+            self._request(entry)
 
     def _collapsed(self, index):
-        if not self._restoring:
-            self._model.expanded.discard(self._model.entry(index).path)
+        self._model.expanded.discard(self._model.entry(index).path)
 
     def _request(self, e, force=False):
         if not e.folder or e.loading or not e.enabled:
@@ -256,17 +168,11 @@ class MaterialsPage(QWidget):
         m = self._models.get(key)
         if not m or m.by_path.get(entry.path) is not entry:
             return
-        entry.loading = cached
-        entry.error = error
+        entry.loading, entry.error = cached, error
         current = m is self._model
         scroll = self._tree.verticalScrollBar().value() if current else 0
-        changed = False
-        if not error:
-            self._restoring = True
-            try:
-                changed = m.apply(entry, nodes, 0 if cached else fetched)
-            finally:
-                self._restoring = False
+        with QSignalBlocker(self._tree):  # 重建与还原时不将 Qt 的展开信号当成用户操作
+            changed = not error and m.apply(entry, nodes, 0 if cached else fetched)
         if current:
             if changed:
                 self._restore(scroll)
@@ -292,10 +198,8 @@ class MaterialsPage(QWidget):
             text = root.error + "，点击「刷新」重试。" + (" 当前展示上次的目录。" if available else "")
         elif root.loading:
             text = "正在刷新，当前展示上次的目录…" if available else "正在加载根目录…"
-        elif not root.children:
-            text = "此课程暂无资料"
         else:
-            text = ""
+            text = "" if root.children else "此课程暂无资料"
         self._notice.setText(text)
         self._notice.setVisible(bool(text))
         count, size, pending = m.selected(root) if available else (0, 0, 0)
@@ -312,23 +216,20 @@ class MaterialsPage(QWidget):
             view.update()
 
     def _open_in_browser(self):
-        course = self.current_course()
-        if course is None:
-            return
-        QDesktopServices.openUrl(QUrl(material_page_url(course)))
-        self._toast(f"已在系统浏览器打开「{course.name}」资料页")
+        if course := self.current_course():
+            QDesktopServices.openUrl(QUrl(material_page_url(course)))
+            self._toast(f"已在系统浏览器打开「{course.name}」资料页")
 
     def _update_dir_ui(self):
         self._dir_path.set_full_text(self.download_dir)
 
     def _pick_dir(self):
         chosen = QFileDialog.getExistingDirectory(self, "选择下载目录", self.download_dir)
-        if not chosen:
-            return
-        self.download_dir = chosen
-        self._settings.setValue("download/dir", chosen)
-        self._update_dir_ui()
-        self._toast("下载目录已更新，后续下载将保存到该目录")
+        if chosen:
+            self.download_dir = chosen
+            self._settings.setValue("download/dir", chosen)
+            self._update_dir_ui()
+            self._toast("下载目录已更新，后续下载将保存到该目录")
 
     def _open_dir(self):
         os.makedirs(self.download_dir, exist_ok=True)    # 目录可能尚未创建（还没下载过）
